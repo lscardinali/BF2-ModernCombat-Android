@@ -3,17 +3,10 @@ package com.lscardinali.bf2mc
 import android.content.Context
 import java.io.File
 
-// <base>/user/settings.toml, where <base> is the folder that holds the game, chosen as app_main.cpp chooses it.
+// <internal files>/user/settings.toml, where app_main.cpp looks for the user folder whatever volume holds the game.
 // Renderer::Init reads it when the game starts.
 class GameSettings(context: Context) {
-    private val file: File = File(
-        File(
-            listOf(context.filesDir, context.getExternalFilesDir(null)).firstOrNull { GameImport.installed(it) }
-                ?: context.filesDir,
-            "user"
-        ),
-        "settings.toml"
-    )
+    private val file: File = File(File(context.filesDir, "user"), "settings.toml")
 
     var fillScreen: Boolean = false
 

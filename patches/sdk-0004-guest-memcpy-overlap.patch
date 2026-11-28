@@ -1,0 +1,62 @@
+diff --git a/src/kernel/crt/memory.cpp b/src/kernel/crt/memory.cpp
+index 31c5384..bb0b3fb 100644
+--- a/src/kernel/crt/memory.cpp
++++ b/src/kernel/crt/memory.cpp
+@@ -7,18 +7,38 @@
+  * @copyright   Copyright (c) 2026 Tom Clay <tomc@tctechstuff.com>
+  * @license     BSD 3-Clause License
+  */
++#include <atomic>
++#include <cstdint>
+ #include <cstring>
+ 
+ #include <rex/hook.h>
++#include <rex/logging.h>
+ 
+ namespace rex::kernel::crt {
+ 
++// The guest's memcpy and XMemCpy copy forwards, so a game may use them on overlapping ranges and get
++// what a forward copy gives. The host's memcpy is undefined there, and on Android bionic picks its memcpy
++// by CPU: an overlapping copy came out differently on a Snapdragon 8 Gen 2 than on a Cortex-A75/A55 phone
++// (MSVC's memcpy is a memmove, which is why Windows never showed it). Overlaps copy like the guest does.
++static void* GuestForwardCopy(void* dst, const void* src, size_t n) {
++  auto d = reinterpret_cast<uintptr_t>(dst), s = reinterpret_cast<uintptr_t>(src);
++  if (d + n <= s || s + n <= d || d == s) return std::memcpy(dst, src, n);
++  static std::atomic<int> logged{0};
++  if (logged.fetch_add(1, std::memory_order_relaxed) < 10)
++    REXLOG_WARN("guest memcpy over overlapping ranges: {} bytes, dst {} src", n, d < s ? "below" : "above");
++  if (d < s) return std::memmove(dst, src, n);  // the same bytes a forward copy writes
++  auto* dp = static_cast<uint8_t*>(dst);
++  auto* sp = static_cast<const uint8_t*>(src);
++  for (size_t i = 0; i < n; ++i) dp[i] = sp[i];  // destination above: a forward copy repeats the source
++  return dst;
++}
++
+ // ---------------------------------------------------------------------------
+ // Standard memory operations
+ // ---------------------------------------------------------------------------
+ 
+ static void* native_memcpy(void* dst, const void* src, size_t n) {
+-  return std::memcpy(dst, src, n);
++  return GuestForwardCopy(dst, src, n);
+ }
+ 
+ static void* native_memmove(void* dst, const void* src, size_t n) {
+@@ -38,7 +58,7 @@ static void* native_memchr(const void* ptr, int val, size_t n) {
+ // ---------------------------------------------------------------------------
+ 
+ static void* native_XMemCpy(void* dst, const void* src, size_t n) {
+-  return std::memcpy(dst, src, n);
++  return GuestForwardCopy(dst, src, n);
+ }
+ 
+ static void* native_XMemSet(void* dst, int val, size_t n) {
+@@ -60,7 +80,7 @@ static void* native_memset_vmx(void* dst, int val, size_t n) {
+ static int native_memcpy_s(void* dst, size_t dstsz, const void* src, size_t count) {
+   if (!dst || !src || count > dstsz)
+     return 22;  // EINVAL
+-  std::memcpy(dst, src, count);
++  GuestForwardCopy(dst, src, count);
+   return 0;
+ }
+ 

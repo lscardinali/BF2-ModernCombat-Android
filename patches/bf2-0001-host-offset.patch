@@ -20,7 +20,7 @@ index ab799dc..a2b477b 100644
    uint32_t v;
    std::memcpy(&v, Host(base, a), 4);
 diff --git a/project/src/native_audio/audio_system.cpp b/project/src/native_audio/audio_system.cpp
-index b02ef21..44806a8 100644
+index b02ef21..e1ea893 100644
 --- a/project/src/native_audio/audio_system.cpp
 +++ b/project/src/native_audio/audio_system.cpp
 @@ -27,8 +27,14 @@ namespace {
@@ -38,11 +38,12 @@ index b02ef21..44806a8 100644
  // Frames kept queued on the host stream before the guest is asked for more (~32 ms).
  constexpr uint32_t kTargetQueuedFrames = 6;
  
-@@ -75,7 +81,13 @@ bool NativeAudioSystem::OpenDevice() {
+@@ -75,7 +81,14 @@ bool NativeAudioSystem::OpenDevice() {
      return false;
    }
    sdl_audio_ = true;
-+#ifdef __ANDROID__
++#ifdef __linux__
++  // Android, and the Steam Deck's PipeWire, whose default device opens at 44.1 kHz too
 +  // SDL's default guess is 44.1 kHz on a 48 kHz mixer: resampled there and back.
 +  const SDL_AudioSpec device_spec{SDL_AUDIO_F32LE, 2, int(kSampleRate)};
 +  device_ = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &device_spec);
@@ -52,7 +53,7 @@ index b02ef21..44806a8 100644
    if (!device_) {
      REXLOG_ERROR("[native-audio] unable to open the playback device: {}", SDL_GetError());
      return false;
-@@ -84,8 +96,8 @@ bool NativeAudioSystem::OpenDevice() {
+@@ -84,8 +97,8 @@ bool NativeAudioSystem::OpenDevice() {
    int frames = 0;
    if (SDL_GetAudioDeviceFormat(device_, &spec, &frames)) device_channels_ = spec.channels >= 6 ? 6 : 2;
    const char* name = SDL_GetAudioDeviceName(device_);
@@ -63,7 +64,7 @@ index b02ef21..44806a8 100644
    return true;
  }
  
-@@ -123,7 +135,13 @@ X_STATUS NativeAudioSystem::RegisterClient(uint32_t callback, uint32_t callback_
+@@ -123,7 +136,13 @@ X_STATUS NativeAudioSystem::RegisterClient(uint32_t callback, uint32_t callback_
      if (c.stream) {
        SDL_SetAudioStreamGetCallback(
            c.stream,
@@ -78,7 +79,7 @@ index b02ef21..44806a8 100644
            this);
      }
    }
-@@ -170,6 +188,13 @@ void NativeAudioSystem::SubmitFrame(uint32_t index, uint32_t samples) {
+@@ -170,6 +189,13 @@ void NativeAudioSystem::SubmitFrame(uint32_t index, uint32_t samples) {
        out[i * 2 + 1] = std::clamp((ch(1, i) + mid + ch(5, i) * kSide) * kScale, -1.0f, 1.0f);
      }
    }
@@ -92,7 +93,7 @@ index b02ef21..44806a8 100644
    // PC settings volume (0 while the settings menu holds the game).
    SDL_SetAudioStreamGain(stream, pcs::Volume());
    if (!g_output_stalled.load(std::memory_order_relaxed))
-@@ -182,6 +207,8 @@ void NativeAudioSystem::SubmitFrame(uint32_t index, uint32_t samples) {
+@@ -182,6 +208,8 @@ void NativeAudioSystem::SubmitFrame(uint32_t index, uint32_t samples) {
    }
  }
  
@@ -101,7 +102,7 @@ index b02ef21..44806a8 100644
  void NativeAudioSystem::WorkerMain() {
    auto* thread = rex::system::XThread::GetCurrentThread();
    // BF2_AUDIO_LOG=1: per-second render driver and XMA counters.
-@@ -189,6 +216,7 @@ void NativeAudioSystem::WorkerMain() {
+@@ -189,6 +217,7 @@ void NativeAudioSystem::WorkerMain() {
    bool log = log_env && *log_env && *log_env != '0';
    auto log_start = std::chrono::steady_clock::now();
    uint32_t callbacks = 0;
@@ -109,7 +110,7 @@ index b02ef21..44806a8 100644
    // An output device that stops consuming (a TV or receiver switched off) keeps the stream full,
    // and the guest would wait on its mixer callbacks forever: after 200 ms without progress the
    // worker paces by the clock, as without a device, and drops the output until it plays again.
-@@ -203,14 +231,21 @@ void NativeAudioSystem::WorkerMain() {
+@@ -203,14 +232,21 @@ void NativeAudioSystem::WorkerMain() {
    while (running_) {
      if (log && std::chrono::steady_clock::now() - log_start >= std::chrono::seconds(1)) {
        auto x = XmaEngine::Get().TakeStats();
@@ -135,7 +136,7 @@ index b02ef21..44806a8 100644
      bool stalled = false;
      {
        std::lock_guard guard(lock_);
-@@ -250,8 +285,14 @@ void NativeAudioSystem::WorkerMain() {
+@@ -250,8 +286,14 @@ void NativeAudioSystem::WorkerMain() {
      }
      for (uint32_t i = 0; i < count && running_; i++) {
        uint64_t args[] = {due[i][1]};
@@ -150,11 +151,11 @@ index b02ef21..44806a8 100644
      }
      if (!device_ || stalled) {
        // One 256-sample frame per 5.333 ms, on a fixed schedule (a plain sleep after the
-@@ -261,6 +302,13 @@ void NativeAudioSystem::WorkerMain() {
+@@ -261,6 +303,13 @@ void NativeAudioSystem::WorkerMain() {
        clock_next += std::chrono::nanoseconds(5333333);
        std::this_thread::sleep_until(clock_next);
      }
-+#ifdef __ANDROID__
++#ifdef __linux__  // Android and the Steam Deck: the device asks for about 4 frames at a time on both
 +    else {
 +      // The device takes about 4 frames at a time. Asked for them in one burst, the guest answers some with silence:
 +      // keep the callbacks apart, a little faster than the clock so the queue can catch up.
@@ -360,3 +361,71 @@ index 47f8765..6eed6a0 100644
      address += 16; output += 16; bytes -= 16;
    }
  }
+diff --git a/project/src/script_input.h b/project/src/script_input.h
+index e8b654d..ed4cc96 100644
+--- a/project/src/script_input.h
++++ b/project/src/script_input.h
+@@ -1,7 +1,7 @@
+ // Scripted pad for automated tests. Set BF2_INPUT=<file>; each line is
+ //   <seconds> <BUTTON[+BUTTON...]> [hold_ms]
+ // with seconds measured from driver setup. Buttons: A B X Y START BACK UP DOWN
+-// LEFT RIGHT LB RB LT RT LS RS, or stick axes LX=<-1..1> LY=<-1..1>.
++// LEFT RIGHT LB RB LT RT LS RS, or stick axes LX=<-1..1> LY=<-1..1> RX=<-1..1> RY=<-1..1>.
+ // The file is re-read when it grows, so lines can be appended while running.
+ // Lines starting with '#' are ignored.
+ 
+@@ -55,7 +55,7 @@ class ScriptInputDriver final : public rex::input::InputDriver {
+     double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count();
+     uint16_t buttons = 0;
+     uint8_t lt = 0, rt = 0;
+-    int16_t lx = 0, ly = 0;
++    int16_t lx = 0, ly = 0, rx = 0, ry = 0;
+     {
+       std::lock_guard<std::mutex> lock(mutex_);
+       for (const auto& e : events_) {
+@@ -65,6 +65,8 @@ class ScriptInputDriver final : public rex::input::InputDriver {
+         if (e.rt) rt = 255;
+         if (e.has_lx) lx = e.lx;
+         if (e.has_ly) ly = e.ly;
++        if (e.has_rx) rx = e.rx;
++        if (e.has_ry) ry = e.ry;
+       }
+     }
+     std::memset(out, 0, sizeof(*out));
+@@ -74,6 +76,8 @@ class ScriptInputDriver final : public rex::input::InputDriver {
+     out->gamepad.right_trigger = rt;
+     out->gamepad.thumb_lx = lx;
+     out->gamepad.thumb_ly = ly;
++    out->gamepad.thumb_rx = rx;
++    out->gamepad.thumb_ry = ry;
+   }
+ 
+   X_RESULT GetDeviceCapabilities(rex::input::DeviceId id, uint32_t,
+@@ -132,8 +136,8 @@ class ScriptInputDriver final : public rex::input::InputDriver {
+   struct Event {
+     double t = 0, hold = 0.12;
+     uint16_t buttons = 0;
+-    bool lt = false, rt = false, has_lx = false, has_ly = false;
+-    int16_t lx = 0, ly = 0;
++    bool lt = false, rt = false, has_lx = false, has_ly = false, has_rx = false, has_ry = false;
++    int16_t lx = 0, ly = 0, rx = 0, ry = 0;
+   };
+ 
+   // The game polls the pad thousands of times a second: look at the file 4 times a second.
+@@ -170,10 +174,14 @@ class ScriptInputDriver final : public rex::input::InputDriver {
+ 
+   static void Apply(Event& e, const std::string& k) {
+     using namespace rex::input;
+-    if (k.rfind("LX=", 0) == 0 || k.rfind("LY=", 0) == 0) {
++    if (k.size() > 3 && (k[0] == 'L' || k[0] == 'R') && (k[1] == 'X' || k[1] == 'Y') && k[2] == '=') {
+       double v = std::clamp(std::atof(k.c_str() + 3), -1.0, 1.0);
+       int16_t s = (int16_t)(v * 32767);
+-      if (k[1] == 'X') { e.lx = s; e.has_lx = true; } else { e.ly = s; e.has_ly = true; }
++      if (k[0] == 'L') {
++        if (k[1] == 'X') { e.lx = s; e.has_lx = true; } else { e.ly = s; e.has_ly = true; }
++      } else {
++        if (k[1] == 'X') { e.rx = s; e.has_rx = true; } else { e.ry = s; e.has_ry = true; }
++      }
+       return;
+     }
+     static const struct { const char* name; uint16_t bit; } kMap[] = {

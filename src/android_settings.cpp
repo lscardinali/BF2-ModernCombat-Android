@@ -2,6 +2,8 @@
 // (GameSettings.kt, the renderer's device tiers), and the game's own menu keeps volume and controls.
 #include <SDL3/SDL.h>
 
+#include <cstdlib>
+
 #include <rex/runtime.h>
 
 #include "pc_game_info.h"
@@ -20,7 +22,7 @@ float ResolutionScale() { return 1.0f; }
 int MsaaSamples() { return 1; }
 // Bloom costs a chain of full-screen passes a phone with little memory cannot spare.
 bool EffectEnabled(int) {
-  static const bool on = SDL_GetSystemRAM() > 4096;
+  static const bool on = SDL_GetSystemRAM() > 4096 && !std::getenv("BF2_LOW_TIER");
   return on;
 }
 int Anisotropy() { return 0; }

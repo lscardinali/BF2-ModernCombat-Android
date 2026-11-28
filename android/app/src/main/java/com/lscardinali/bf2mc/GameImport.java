@@ -8,8 +8,9 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.List;
 
-// Extracts the Battlefield 2: Modern Combat disc image into <files>/game: default.xex first (its SHA-256 must be the
-// one the game was recompiled from, see README), then the rest, all into <files>/game.import, renamed to game only
+// Extracts the Battlefield 2: Modern Combat disc image into <base>/game (GameLocation picks the base: the SD card when
+// there is one): default.xex first (its SHA-256 must be the one the game was recompiled from, see README), then the
+// rest, all into <base>/game.import, renamed to game only
 // once complete, so an interrupted import never looks like an installed game. What only multiplayer or the console
 // uses stays on the disc. Plain Java (no Android classes) so it also runs on the PC.
 public final class GameImport {

@@ -31,9 +31,14 @@ Battlefield 2: Modern Combat belongs to Electronic Arts and DICE. This project i
 | Touch controls for play | not yet: touch only does A (one finger) and START (two fingers), enough for menus. Play with a controller. |
 | Multiplayer | not supported |
 
-Tested on a Redmi phone (Unisoc T7250, Mali-G57, 3 GB, Android 15): menus at 30 fps, the first mission at about 6 to 11 fps at half resolution, limited by the GPU. The target is Snapdragon 865 and newer, which hasn't been tried yet. Reports from other phones are very welcome.
+Tested on:
 
-**Phone requirements:** arm64, Android 12 or newer, Vulkan 1.1 or newer, and about 4.5 GB free for the game files.
+- **Retroid Pocket 6** (Snapdragon 8 Gen 2 class, Adreno 740, Android 13): the first mission at the game's own 30 fps, full resolution, about 26 ms of GPU time a frame.
+- **Redmi phone** (Unisoc T7250, Mali-G57, 3 GB, Android 15): menus at 30 fps, the first mission at about 6 to 11 fps at half resolution, limited by the GPU.
+
+The game runs at 30 fps on the Xbox 360, and the port keeps that cap. Reports from other devices are very welcome.
+
+**Phone requirements:** arm64, Android 12 or newer, Vulkan 1.1 or newer, and about 4.5 GB free for the game files, on an SD card or in the phone's storage.
 
 ## Build your APK
 
@@ -63,7 +68,7 @@ The APK lands in `android/app/build/outputs/apk/`. A release build is shrunk wit
 
 ## Installing the game on the phone
 
-The app opens on a home screen. With no game installed, it asks for the disc image through the system file picker. It checks `default.xex`, then extracts what the campaign uses (about 4 GB) into the app's own storage. The multiplayer data stays behind, and the `.iso` can be deleted afterwards.
+The app opens on a home screen. With no game installed, it asks for the disc image through the system file picker. It checks `default.xex`, then extracts what the campaign uses (about 4 GB). With an SD card in the device and room on it, the files go to the app's own folder there (`Android/data/com.lscardinali.bf2mc/files` on the card, so no storage permission is needed). Otherwise they go to the app's internal storage. The multiplayer data stays behind, and the `.iso` can be deleted afterwards. Saves and settings always stay in internal storage. When the game is on the SD card, its logs and cache go there too.
 
 ## Playing
 
@@ -89,6 +94,14 @@ The app opens on a home screen. With no game installed, it asks for the disc ima
 
 **Renderer.** The game issues Direct3D 9-style calls on the Xbox 360's Xenos GPU. The PC port's hooks catch them, and its translator turns the game's shader microcode into HLSL. On the phone, glslang compiles that HLSL to SPIR-V, and `vk_renderer.cpp` draws with dynamic rendering. Presenting runs on its own thread, so waiting for the GPU doesn't hold the game.
 
+**Shaders on Adreno.** The PC port's translator gives each shader the Xenos register file as an array (`float4 r[64]`) and decodes every texture fetch from its fetch constant at run time, picking vector components by index (`xtexpost`). Adreno's compiler puts anything indexed like that in scratch memory. On an Adreno 740 one terrain shader cost 140 ms a frame, and the fetch decode half of everything else. `vk_renderer.cpp` now rewrites each translated shader before compiling it:
+
+- `ScalarizeRegisters` turns the array into plain variables, only the ones the shader uses;
+- `FastTexPost` writes the decode out per component;
+- `SpecializedPs` compiles a pixel shader per combination of its texture formats, sign modes and swizzles, read from the fetch constants at draw time, so the decode folds away. A material uses one or two combinations; each compiles once and is kept on disk.
+
+Together they took the first mission on the Retroid Pocket 6 from about 7 fps (150 ms of GPU time a frame) to the game's 30 fps (26 ms). `user/no_scalarize`, `user/no_fasttex` and `user/no_spec` turn them off for comparisons.
+
 **Device tiers.** With 4 GB of memory or less, the renderer draws at half resolution, caps mipmapped textures at 256, keeps unused textures under 192 MB, and uses cheaper shaders and filtering, with bloom off. Above 4 GB it runs at full resolution, with textures up to 1024 and a 768 MB budget. `user/scale` and `user/max_texture` in the app's files override the first two.
 
 **In the background.** Android takes the window away and SDL blocks its main thread. An event watch in `app_main.cpp` stops the audio mixer and the vblank interrupt, and the present thread holds the next frame, so the game thread stops in `BeginFrame`. While it's away the process uses about 20% of one core, down from about 130%. On return, the present thread makes a new Vulkan surface and swapchain. `KeepAliveService` is a foreground service while the game is away, which moves the process from the cached class Android kills first to perceptible (`oom_score_adj` 50).
@@ -108,7 +121,7 @@ git push origin v0.1.0
 
 ## Debugging
 
-Files in the app's `files/user` folder switch these on: `gpu_times` (GPU time per pass, every 150 frames), `capture` (a frame number: its draws logged and its targets dumped, see `tools/capture_app.ps1`), `dump_stacks`, `draw_stacks` (a number of seconds: the guest call stack of every draw in two frames after that long), `audio_log`, `pcm_dump`, `force_vulkan_11`, `no_perf_hint`. `user/script.txt` is a scripted pad, as `pads/mission.txt` shows.
+Files in the app's `files/user` folder switch these on: `gpu_times` (GPU time per pass, every 150 frames), `capture` (a frame number: its draws logged and its targets dumped, see `tools/capture_app.ps1`), `dump_stacks`, `draw_stacks` (a number of seconds: the guest call stack of every draw in two frames after that long), `audio_log`, `pcm_dump`, `force_vulkan_11`, `no_perf_hint`, `low_tier` (the low tier whatever the memory), `no_bc` (BC textures decoded on the CPU), `pin_threads` (guest threads on the cores their Xbox affinity names), and `skip_ps` (with `gpu_times`: every other timed frame drops all draws of one pixel shader, cycling through them, to show which shader the GPU time goes to). `user/env.txt` sets environment variables, one `KEY=VALUE` a line (the SDK's settings read `REX_<NAME>`). `user/script.txt` is a scripted pad, as `pads/mission.txt` shows; it takes both sticks (`LX`, `LY`, `RX`, `RY`), and `pads/mission_lookup.txt` also looks up after the landing.
 
 **Windows test build.** `windows/CMakeLists.txt` builds the app's own sources into `out/windows/bf2mc.exe`, so the renderer can be tested on a PC under a debugger. It needs Visual Studio's C++ tools, LLVM in `C:\Program Files\LLVM` and the Android SDK's CMake and Ninja.
 
@@ -132,6 +145,8 @@ Results land in `out/runs/<Name>`. The scripted pad re-reads `out/windows/user/s
 - `harness/trace_hooks.cpp` (`BF2_TRACE=<s>`), `src/thread_dump.cpp` (`BF2_DUMP_AFTER=<s>`) and `tools/gen_calls.py` are how the last two were found: debuggerd needs root on a release phone.
 - glslang ignores `[[vk::binding]]` under HLSL register mapping, and shifts a ByteAddressBuffer like a texture rather than a storage buffer. `tools/spv_bindings.py` prints where things landed.
 - The audio device takes 960 samples (3.75 of the game's frames) at a time. When the game's mixer was asked for them in one burst, it answered many with a frame of exact silence: about 40% of frames. `audio_system.cpp` keeps its callbacks about 5 ms apart, which brings that down to about 0.2%. `audio_log` reports how often the output starved.
+- The guest's `memcpy` and `XMemCpy` copy forwards, and the game relies on that for overlapping ranges. The host's `memcpy` is undefined there, and bionic picks its implementation by CPU: on a Snapdragon 8 Gen 2 the overlapping copy came out differently, and the first mission never finished loading (the main thread walked past the root of a scene tree). `patches/sdk-0004-guest-memcpy-overlap.patch` copies overlaps the way the guest does. MSVC's `memcpy` is a `memmove`, which is why Windows never showed it.
+- `pread` can stop short. The SDK passed short reads on to the game as complete. `patches/sdk-0003-posix-file-reads.patch` reads on to the end, through a bounce buffer when the kernel can't write into a write-watched guest page (`EFAULT`). It also sorts directory listings by name, as the console and Windows give them.
 - The SDK's timer queue, which fires the guest's kernel timers, waited by spinning: spin, yield and 1 ms naps, about 20% of a core with nothing due. `patches/sdk-0002-timer-queue-wait.patch` waits on a condition variable instead. disruptorplus's own blocking strategy can't be used, because it passes `wait_until`'s arguments in the wrong order.
 
 ## Contributing

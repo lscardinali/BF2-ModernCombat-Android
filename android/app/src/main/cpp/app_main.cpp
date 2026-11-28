@@ -61,12 +61,32 @@ void SetEnv(const char* name, const std::string& value) {
 fs::path FindGameBase(fs::path& user_base) {
   std::error_code ec;
 #ifdef __ANDROID__
-  for (const char* dir : {SDL_GetAndroidInternalStoragePath(), SDL_GetAndroidExternalStoragePath()}) {
-    if (dir && fs::exists(fs::path(dir) / "game" / "default.xex", ec)) {
-      user_base = dir;
-      return dir;
+  // user/ (saves, settings) is always in internal storage. The game files may be elsewhere (GameLocation.kt):
+  // where the import recorded them in user/game_dir, the app's folder on a removable SD card, internal storage, or
+  // shared storage.
+  const char* internal = SDL_GetAndroidInternalStoragePath();
+  const char* shared = SDL_GetAndroidExternalStoragePath();
+  user_base = internal ? internal : "";
+  std::vector<fs::path> candidates;
+  if (std::ifstream f(user_base / "user" / "game_dir"); f) {
+    std::string recorded;
+    std::getline(f, recorded);
+    while (!recorded.empty() && (recorded.back() == '\r' || recorded.back() == ' ')) recorded.pop_back();
+    if (!recorded.empty()) candidates.emplace_back(recorded);
+  }
+  if (shared) {  // the same app folder on each other volume: /storage/<volume>/Android/data/<package>/files
+    const std::string s = shared;
+    if (const size_t at = s.find("/Android/"); at != std::string::npos) {
+      for (const auto& volume : fs::directory_iterator("/storage", ec)) {
+        const std::string name = volume.path().filename().string();
+        if (name != "emulated" && name != "self") candidates.push_back(volume.path().string() + s.substr(at));
+      }
     }
   }
+  if (internal) candidates.emplace_back(internal);
+  if (shared) candidates.emplace_back(shared);
+  for (const fs::path& dir : candidates)
+    if (fs::exists(dir / "game" / "default.xex", ec)) return dir;
 #else
   user_base = SDL_GetBasePath();
   for (fs::path dir = user_base; !dir.empty() && dir != dir.parent_path(); dir = dir.parent_path())
@@ -141,10 +161,26 @@ int main(int argc, char** argv) {
   }
   fs::current_path(user_base, ec);
   fs::path game = base / "game", user = user_base / "user";
+  // logs and the runtime's cache (they can grow to hundreds of MB) go next to the game files when those are on another
+  // volume, an SD card most often; saves, settings and the shader cache stay in user/
+#ifdef __ANDROID__
+  const fs::path work = base == user_base ? user : base;
+#else
+  const fs::path work = user;  // the Windows test build: the game folder is the repository
+#endif
   fs::create_directories(user, ec);
 
+  // user/env.txt: KEY=VALUE lines set as environment variables (cvars read REX_<NAME>), for debugging on a phone
+  if (std::ifstream f(user / "env.txt"); f) {
+    for (std::string line; std::getline(f, line);) {
+      while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+      if (auto eq = line.find('='); eq != std::string::npos && line[0] != '#') SetEnv(line.substr(0, eq).c_str(), line.substr(eq + 1));
+    }
+  }
   if (fs::exists(user / "audio_log", ec)) SetEnv("BF2_AUDIO_LOG", "1");
   if (fs::exists(user / "no_perf_hint", ec)) SetEnv("BF2_NO_PERF_HINT", "1");
+  if (fs::exists(user / "low_tier", ec)) SetEnv("BF2_LOW_TIER", "1");
+  if (fs::exists(user / "pin_threads", ec)) SetEnv("REX_IGNORE_THREAD_AFFINITIES", "false");
   if (fs::exists(user / "pcm_dump", ec)) SetEnv("BF2_PCM_DUMP", (user / "mix.pcm").string());
   if (std::ifstream f(user / "draw_stacks"); f) {  // a number of seconds: maps two frames after that long
     std::string seconds;
@@ -156,7 +192,7 @@ int main(int argc, char** argv) {
   rex::cvar::ApplyEnvironment();
   auto log_config = rex::BuildLogConfig(REXCVAR_GET(log_level), {});
   log_config.app_name = "bf2mc";
-  log_config.log_dir = user / "logs";
+  log_config.log_dir = work / "logs";
   rex::ApplyLogCvarOverrides(log_config);
   rex::InitLogging(log_config);
   REXLOG_INFO("android: game in {}", game.string());
@@ -194,13 +230,13 @@ int main(int argc, char** argv) {
     return input;
   };
 
-  static rex::Runtime runtime(game, user, {}, user / "cache", {});
+  static rex::Runtime runtime(game, user, {}, work / "cache", {});
   rex::PPCImageInfo info = PPCImageConfig;
   auto status = runtime.Setup(info, std::move(config));
   if (XFAILED(status)) {
     REXLOG_ERROR("Runtime setup failed: {:08X}", status);
     rex::FlushLogging();
-    Fail("The game failed to start, see the log in " + (user / "logs").string());
+    Fail("The game failed to start, see the log in " + (work / "logs").string());
     return 1;
   }
   if (info.register_modules) info.register_modules(runtime.kernel_state());
@@ -208,7 +244,7 @@ int main(int argc, char** argv) {
   if (XFAILED(status)) {
     REXLOG_ERROR("Failed to load the XEX: {:08X}", status);
     rex::FlushLogging();
-    Fail("The game failed to load, see the log in " + (user / "logs").string());
+    Fail("The game failed to load, see the log in " + (work / "logs").string());
     return 1;
   }
   if (info.rexcrt_heap && !rex::kernel::crt::InitHeap(REXCVAR_GET(rexcrt_heap_size_mb), runtime.memory())) {

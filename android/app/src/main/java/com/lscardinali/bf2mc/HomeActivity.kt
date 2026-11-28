@@ -18,9 +18,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import java.io.File
 import kotlin.concurrent.thread
 
-// The launcher activity. With the game files in place (<files>/game/default.xex, the same check app_main.cpp makes)
+// The launcher activity. With the game files in place (<base>/game/default.xex, the same check app_main.cpp makes)
 // it offers Play and Settings. Otherwise it asks for the disc image with the system file picker (no storage permission)
-// and extracts it into <files>/game (GameImport). Touch or gamepad: D-pad moves focus, A presses, B is back.
+// and extracts it into <base>/game (GameImport), on the SD card when there is one (GameLocation). Touch or gamepad:
+// D-pad moves focus, A presses, B is back.
 class HomeActivity : ComponentActivity() {
     private lateinit var message: TextView
     private lateinit var detail: TextView
@@ -43,7 +44,7 @@ class HomeActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        GameImport.deleteTree(File(filesDir, GameImport.TEMP))  // an import that was interrupted
+        for (dir in GameLocation.candidates(this)) GameImport.deleteTree(File(dir, GameImport.TEMP))  // an interrupted import
         setContentView(R.layout.activity_home)
         findViewById<View>(R.id.home_scroll).isFocusable = false  // gamepad focus starts on the first button
         message = findViewById(R.id.home_message)
@@ -84,7 +85,7 @@ class HomeActivity : ComponentActivity() {
 
     private fun defaultButton(): Button = if (primary.isEnabled) primary else quit
 
-    private fun installed() = GameImport.installed(filesDir) || GameImport.installed(getExternalFilesDir(null))
+    private fun installed() = GameLocation.installed(this) != null
 
     private fun showState() {
         val ready = installed()
@@ -119,7 +120,7 @@ class HomeActivity : ComponentActivity() {
         detail.text = ""
         progress.progress = 0
         setBusy(true)
-        val dir = filesDir
+        val dir = GameLocation.importTarget(this)
         var lastPost = 0L
         var lastIndex = 0
         worker = thread(name = "GameImport") {
@@ -137,6 +138,7 @@ class HomeActivity : ComponentActivity() {
                         !cancel
                     }
                 }
+                if (ok) GameLocation.record(this, dir)
                 if (ok) null else getString(R.string.import_cancelled)
             } catch (e: GameImport.WrongDiscException) {
                 getString(R.string.import_wrong_disc, e.sha256 ?: "no default.xex")

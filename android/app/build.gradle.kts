@@ -11,6 +11,9 @@ val signingProps = Properties().apply {
     if (f.isFile) f.inputStream().use { load(it) }
 }
 fun signingValue(env: String, prop: String): String? = System.getenv(env) ?: signingProps.getProperty(prop)
+// -Pbf2.debuggableRelease: a release build that run-as can read and that keeps libmain.so's symbols, to debug a phone
+// that has the release installed without reinstalling (same key, so the imported game stays)
+val debuggableRelease = providers.gradleProperty("bf2.debuggableRelease").isPresent
 val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
     ?: signingProps.getProperty("storeFile")?.let { rootProject.file("../signing/$it").path }
 
@@ -75,7 +78,7 @@ android {
                 enable = true
             }
             isShrinkResources = true
-            isDebuggable = false
+            isDebuggable = debuggableRelease
             isJniDebuggable = false
             ndk {
                 debugSymbolLevel = "NONE"  // the native libraries ship stripped
@@ -91,8 +94,8 @@ android {
 // Debug builds keep the recompiled functions' names in libmain.so, for the stack dumps (src/thread_dump.cpp). Release
 // strips them: about 75 MB less.
 androidComponents {
-    onVariants(selector().withBuildType("debug")) { variant ->
-        variant.packaging.jniLibs.keepDebugSymbols.add("**/libmain.so")
+    onVariants(selector().all()) { variant ->
+        if (variant.buildType == "debug" || debuggableRelease) variant.packaging.jniLibs.keepDebugSymbols.add("**/libmain.so")
     }
 }
 

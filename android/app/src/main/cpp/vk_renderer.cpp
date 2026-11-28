@@ -11,6 +11,7 @@
 #include <xxhash.h>
 
 #include <algorithm>
+#include <cctype>
 #include <array>
 #include <bit>
 #include <chrono>
@@ -201,6 +202,149 @@ std::string PlainMultiply(std::string hlsl) {
   return hlsl;
 }
 
+// The translator gives each shader the Xenos register file as an array, float4 r[64], zeroed and filled by loops.
+// Every access the game's shaders make uses a constant index, but a big private array is what Adreno's compiler puts in
+// scratch memory: one 33 KB terrain shader cost 140 ms a frame on an Adreno 740. As plain variables r0, r1, ... (only
+// the ones used) they stay in registers. Shaders that index registers at run time are left as they are.
+std::string ScalarizeRegisters(std::string hlsl) {
+  const auto ident = [](char ch) { return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_'; };
+  // the declaration and the two set-up loops, as the translator writes them
+  const std::string decl_head = "float4 r[";
+  size_t decl = hlsl.find(decl_head);
+  if (decl == std::string::npos) return hlsl;
+  const size_t decl_end = hlsl.find("];", decl);
+  if (decl_end == std::string::npos) return hlsl;
+  const std::string zero_loop_head = "[unroll] for (int ri = 0; ri < ";
+  const std::string zero_loop_tail = "; ++ri) r[ri] = float4(0.0, 0.0, 0.0, 0.0);";
+  const std::string in_loop_head = "[unroll] for (int ii = 0; ii < ";
+  const std::string in_loop_tail = "; ++ii) r[ii] = xi.o[ii];";
+  size_t zero = hlsl.find(zero_loop_head);
+  size_t zero_end = zero == std::string::npos ? zero : hlsl.find(zero_loop_tail, zero);
+  size_t in = hlsl.find(in_loop_head);
+  size_t in_end = in == std::string::npos ? in : hlsl.find(in_loop_tail, in);
+  if (zero == std::string::npos || zero_end == std::string::npos) return hlsl;
+  int inputs = 0;
+  if (in != std::string::npos) {
+    if (in_end == std::string::npos) return hlsl;
+    inputs = std::atoi(hlsl.c_str() + in + in_loop_head.size());
+  }
+
+  // every other r[...] must have a constant index; find the highest
+  int top = -1;
+  for (size_t at = hlsl.find("r[", decl_end); at != std::string::npos; at = hlsl.find("r[", at + 2)) {
+    if (at > 0 && ident(hlsl[at - 1])) continue;  // xr[, lst[, ...
+    if ((zero != std::string::npos && at > zero && at < zero_end + zero_loop_tail.size()) ||
+        (in != std::string::npos && at > in && at < in_end + in_loop_tail.size()))
+      continue;
+    size_t p = at + 2, q = p;
+    while (q < hlsl.size() && std::isdigit(static_cast<unsigned char>(hlsl[q]))) ++q;
+    if (q == p || q >= hlsl.size() || hlsl[q] != ']') return hlsl;  // indexed at run time
+    top = std::max(top, std::atoi(hlsl.c_str() + p));
+  }
+  const int count = std::max(top + 1, 1);
+
+  // rewrite from the back so earlier offsets stay valid: uses, the loops, then the declaration
+  std::string out;
+  out.reserve(hlsl.size());
+  size_t last = 0;
+  const size_t skip_from[2] = {zero, in}, skip_to[2] = {zero_end + zero_loop_tail.size(),
+                                                        in == std::string::npos ? in : in_end + in_loop_tail.size()};
+  std::string init = "float4";
+  for (int i = 0; i < count; ++i) init += (i ? ", r" : " r") + std::to_string(i) + " = float4(0.0, 0.0, 0.0, 0.0)";
+  init += ";";
+  for (int i = 0; i < std::min(inputs, count); ++i) init += "\n  r" + std::to_string(i) + " = xi.o[" + std::to_string(i) + "];";
+  for (size_t at = 0; at < hlsl.size();) {
+    if (at == decl) {
+      out.append(hlsl, last, at - last);
+      out += init;
+      at = last = decl_end + 2;
+      continue;
+    }
+    bool skipped = false;
+    for (int k = 0; k < 2; ++k)
+      if (skip_from[k] != std::string::npos && at == skip_from[k]) {
+        out.append(hlsl, last, at - last);
+        at = last = skip_to[k];
+        skipped = true;
+      }
+    if (skipped) continue;
+    if (at > decl_end && hlsl.compare(at, 2, "r[") == 0 && !(at > 0 && ident(hlsl[at - 1])) &&
+        std::isdigit(static_cast<unsigned char>(hlsl[at + 2]))) {
+      out.append(hlsl, last, at - last);
+      size_t q = at + 2;
+      while (std::isdigit(static_cast<unsigned char>(hlsl[q]))) ++q;
+      out += "r";
+      out.append(hlsl, at + 2, q - (at + 2));
+      at = last = q + 1;  // past ']'
+      continue;
+    }
+    ++at;
+  }
+  out.append(hlsl, last, std::string::npos);
+  return out;
+}
+
+// Timing experiments (wrong pictures, for finding where GPU time goes): user/exp_lod0 samples mip 0 only, without
+// derivatives; user/exp_notexpost skips the per-fetch format decode.
+std::string ShaderExperiments(std::string hlsl, bool lod0, bool notexpost) {
+  if (notexpost) {
+    for (size_t at = hlsl.find("tr = xtexpost(tr,"); at != std::string::npos; at = hlsl.find("tr = xtexpost(tr,", at)) {
+      const size_t end = hlsl.find(';', at);
+      hlsl.replace(at, end - at, "tr = tr");
+    }
+  }
+  if (lod0) {
+    for (size_t at = hlsl.find(".Sample(xs"); at != std::string::npos; at = hlsl.find(".Sample(xs", at)) {
+      // .Sample(xsN, coords) -> .SampleLevel(xsN, coords, 0.0): find the call's closing parenthesis
+      int depth = 0;
+      size_t end = at + 7;
+      for (; end < hlsl.size(); ++end) {
+        if (hlsl[end] == '(') ++depth;
+        else if (hlsl[end] == ')' && --depth == 0) break;
+      }
+      if (end >= hlsl.size()) break;
+      hlsl.insert(end, ", 0.0");
+      hlsl.replace(at, 7, ".SampleLevel");
+      at = end + 5;
+    }
+  }
+  return hlsl;
+}
+
+// The translator's per-fetch decode (xtexpost) picks vector components by index at run time: t[i], t[s], o[j]. Adreno
+// moves a vector indexed like that to scratch memory, for every fetch of every shader: half of a mission frame's GPU
+// time on an Adreno 740. The same decode with each component written out, and the swizzle as a select chain.
+std::string FastTexPost(std::string hlsl) {
+  const std::string head = "float4 xtexpost(float4 t, uint d0, uint d1, uint d3) {";
+  const size_t at = hlsl.find(head);
+  if (at == std::string::npos) return hlsl;
+  const std::string tail = "\n  return o;\n}\n";
+  const size_t end = hlsl.find(tail, at);
+  if (end == std::string::npos) return hlsl;
+  static const char* const kFast = R"(float xpick(float4 t, uint s) {
+  return s == 0u ? t.x : (s == 1u ? t.y : (s == 2u ? t.z : (s == 3u ? t.w : (s == 5u ? 1.0 : 0.0))));
+}
+float xsign(float v, uint sg) { return sg == 2u ? v * 2.0 - 1.0 : (sg == 3u ? xdegamma(v) : v); }
+float4 xtexpost(float4 t, uint d0, uint d1, uint d3) {
+  // Components a format lacks read as copies of its last one (RRRR / RGGG / RGBB), as on Xenos.
+  uint fmt = d1 & 63u;
+  uint bit = 1u << (fmt & 31u);
+  bool hi = fmt >= 32u;
+  if (((hi ? 0x0C00DA92u : 0x49C00307u) & bit) != 0u) t = t.rrrr;
+  else if (((hi ? 0x10032524u : 0x92002400u) & bit) != 0u) t = t.rggg;
+  else if (((hi ? 0x03800000u : 0x00031830u) & bit) != 0u) t = t.rgbb;
+  // Sign: 0 unsigned, 1 signed (host format), 2 unsigned biased, 3 gamma.
+  t = float4(xsign(t.x, (d0 >> 2) & 3u), xsign(t.y, (d0 >> 4) & 3u), xsign(t.z, (d0 >> 6) & 3u), xsign(t.w, (d0 >> 8) & 3u));
+  float4 o = float4(xpick(t, (d3 >> 1) & 7u), xpick(t, (d3 >> 4) & 7u), xpick(t, (d3 >> 7) & 7u), xpick(t, (d3 >> 10) & 7u));
+  int e = int(d3 << 13) >> 26;
+  if (e != 0) o *= exp2(float(e));
+  return o;
+}
+)";
+  hlsl.replace(at, end + tail.size() - at, kFast);
+  return hlsl;
+}
+
 std::string TrimPixelInputs(std::string hlsl, uint32_t inputs) {
   const std::string decl = "float4 o[16] : TEXCOORD0;\n  float4 pts : TEXCOORD16;";
   size_t at = hlsl.find(decl);
@@ -296,7 +440,45 @@ struct PsEntry {
   ShaderInfo info;
   uint64_t key = 0;
   uint32_t inputs = 16;  // varyings it reads
+  // Texture decode specialization (SpecializeTexPost): the final HLSL, each xtexpost call's text and the fetch-constant
+  // words it reads, and a module per combination of those words' decode bits
+  std::string spec_hlsl;
+  struct DecodeCall {
+    std::string text;      // "xtexpost(tr, xf[4].z, xf[4].w, xf[5].y)"
+    uint16_t words[3];     // indices into XState::xf
+  };
+  std::vector<DecodeCall> decode_calls;
+  std::unordered_map<uint64_t, VkShaderModule> variants;
 };
+
+// The fetch-constant bits xtexpost reads: d0's sign modes, d1's format, d3's swizzle and exponent.
+inline uint32_t DecodeBits(int arg, uint32_t v) { return v & (arg == 0 ? 0x3FCu : arg == 1 ? 0x3Fu : 0x7FFFEu); }
+
+// Each xtexpost(tr, xf[N].c, ...) call of a pixel shader, so a draw can have the decode compiled with its own fetch
+// constants: the format branches, sign modes and swizzle then fold away, and the decode costs next to nothing.
+inline void FindDecodeCalls(const std::string& hlsl, std::vector<PsEntry::DecodeCall>& out) {
+  const std::string head = "xtexpost(tr, ";
+  for (size_t at = hlsl.find(head); at != std::string::npos; at = hlsl.find(head, at + head.size())) {
+    const size_t end = hlsl.find(')', at);
+    if (end == std::string::npos) return;
+    PsEntry::DecodeCall call;
+    call.text = hlsl.substr(at, end + 1 - at);
+    size_t p = at + head.size();
+    for (int k = 0; k < 3; ++k) {
+      if (hlsl.compare(p, 3, "xf[") != 0) return;  // not a plain fetch-constant argument: no specialization
+      const int n = std::atoi(hlsl.c_str() + p + 3);
+      const size_t dot = hlsl.find("].", p);
+      if (dot == std::string::npos || n < 0 || n >= 48) return;
+      const char c = hlsl[dot + 2];
+      const int comp = c == 'x' ? 0 : c == 'y' ? 1 : c == 'z' ? 2 : c == 'w' ? 3 : -1;
+      if (comp < 0) return;
+      call.words[k] = uint16_t(n * 4 + comp);
+      p = dot + 3;
+      while (p < hlsl.size() && (hlsl[p] == ',' || hlsl[p] == ' ')) ++p;
+    }
+    out.push_back(std::move(call));
+  }
+}
 
 struct Targets {
   HostRT* color[4] = {};
@@ -643,6 +825,13 @@ class Renderer {
   bool present_pending_[vk::kFramesInFlight] = {};
   VkPipeline present_pipeline_ = VK_NULL_HANDLE;
   bool low_quality_ = false;  // no anisotropy, nearest mips, the game's multiply without its 0 * x rule
+  bool plain_mul_ = false;    // the game's multiply without its 0 * x rule (low_quality_, or user/plain_mul)
+  bool cheap_filter_ = false; // no anisotropy, nearest mips (low_quality_, or user/no_aniso)
+  bool scalarize_ = true;     // registers as plain variables (ScalarizeRegisters); user/no_scalarize turns it off
+  bool exp_lod0_ = false, exp_notexpost_ = false;  // ShaderExperiments
+  bool fast_tex_ = true;  // FastTexPost; user/no_fasttex turns it off
+  bool spec_tex_ = true;  // a pixel shader module per texture decode combination; user/no_spec turns it off
+  VkShaderModule SpecializedPs(PsEntry* ps, const uint32_t* xf);
   void SavePipelineCache();
   // user/capture holds a frame number: that frame's draws are logged and its targets written to user/capture_*.bin
   void CaptureCopies(VkCommandBuffer cmd);
@@ -680,6 +869,15 @@ class Renderer {
   uint32_t gpu_frame_[vk::kFramesInFlight] = {};
   bool gpu_times_ = false;
   bool timing_this_frame_ = false;
+  // user/skip_ps (with gpu_times): each timed frame drops every draw of one pixel shader, cycling through those seen, to
+  // find which shader the GPU time goes to
+  bool skip_ps_mode_ = false;
+  std::vector<uint64_t> ps_seen_;
+  size_t skip_next_ = 0;
+  uint64_t skip_key_ = 0;
+  uint32_t skip_draws_ = 0;
+  uint64_t gpu_skip_key_[vk::kFramesInFlight] = {};
+  uint32_t gpu_skip_draws_[vk::kFramesInFlight] = {};
   uint32_t pass_draws_ = 0;
   uint32_t pass_format_ = 0;
   bool pass_depth_ = false;
@@ -775,10 +973,18 @@ bool Renderer::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffe
 bool Renderer::Init() {
   auto& c = Get();
   const long ram_mb = SDL_GetSystemRAM();
-  const bool low_memory = ram_mb <= 4096;
+  // user/low_tier: the low tier whatever the memory (also turns bloom off, android_settings.cpp)
+  const bool low_memory = ram_mb <= 4096 || std::getenv("BF2_LOW_TIER");
   scale_ = low_memory ? 0.5f : 1.0f;
   max_texture_ = low_memory ? 256 : 1024;
   low_quality_ = low_memory;
+  plain_mul_ = low_quality_ || std::filesystem::exists(g_user_dir / "plain_mul");
+  cheap_filter_ = low_quality_ || std::filesystem::exists(g_user_dir / "no_aniso");
+  scalarize_ = !std::filesystem::exists(g_user_dir / "no_scalarize");
+  exp_lod0_ = std::filesystem::exists(g_user_dir / "exp_lod0");
+  fast_tex_ = !std::filesystem::exists(g_user_dir / "no_fasttex");
+  spec_tex_ = !std::filesystem::exists(g_user_dir / "no_spec");
+  exp_notexpost_ = std::filesystem::exists(g_user_dir / "exp_notexpost");
   texture_budget_ = VkDeviceSize(low_memory ? 192 : 768) << 20;
   if (std::ifstream f(g_user_dir / "scale"); f) f >> scale_;
   if (std::ifstream f(g_user_dir / "max_texture"); f) f >> max_texture_;
@@ -789,7 +995,7 @@ bool Renderer::Init() {
   }
   REXLOG_INFO("bf2native: {} MB of memory: render scale {}, textures up to {} (over {} MB unused ones go)", ram_mb, scale_, max_texture_,
               texture_budget_ >> 20);
-  bc_supported_ = c.features.textureCompressionBC;
+  bc_supported_ = c.features.textureCompressionBC && !std::filesystem::exists(g_user_dir / "no_bc");  // user/no_bc
   const auto ds = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
   depth_format_ = (FormatFeatures(VK_FORMAT_D32_SFLOAT_S8_UINT) & ds) == ds ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D24_UNORM_S8_UINT;
   const auto& lim = c.props.limits;
@@ -826,6 +1032,7 @@ bool Renderer::Init() {
   if (watch_.Start()) REXLOG_INFO("bf2native: write watch on");
   present_pipeline_ = UtilPipeline(util_present_, c.swap_format);
   gpu_times_ = std::filesystem::exists(g_user_dir / "gpu_times", ec);
+  skip_ps_mode_ = gpu_times_ && std::filesystem::exists(g_user_dir / "skip_ps", ec);
   if (gpu_times_) {
     VkQueryPoolCreateInfo qp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     qp.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -892,7 +1099,9 @@ void Renderer::GpuTimesRead(uint32_t slot) {
     const PassTime& k = passes[i];
     line += fmt::format(" {}x{}{}f{} {}d {:.1f}ms |", k.width, k.height, k.depth ? "z" : "", k.format, k.draws, double(stamps[i + 1] - stamps[i]) * ns / 1e6);
   }
-  REXLOG_INFO("gpu frame {}: total {:.1f} ms:{}", gpu_frame_[slot], double(stamps[n - 1] - stamps[0]) * ns / 1e6, line);
+  REXLOG_INFO("gpu frame {}: total {:.1f} ms{}:{}", gpu_frame_[slot], double(stamps[n - 1] - stamps[0]) * ns / 1e6,
+              gpu_skip_key_[slot] ? fmt::format(" without ps {:016x} ({} draws)", gpu_skip_key_[slot], gpu_skip_draws_[slot]) : "",
+              line);
   passes.clear();
 }
 
@@ -903,7 +1112,14 @@ void Renderer::BeginFrame() {
   c.Begin();
   if (gpu_times_) {
     GpuTimesRead(c.frame_index);
-    timing_this_frame_ = frame_ % 150 == 0;
+    if (skip_ps_mode_) gpu_skip_draws_[c.frame_index ^ 1] = skip_draws_;  // the frame just recorded
+    timing_this_frame_ = frame_ % (skip_ps_mode_ ? 15 : 150) == 0;
+    skip_key_ = 0;
+    skip_draws_ = 0;
+    // timed frames alternate: a baseline, then one without the next shader, so each pair sees nearly the same view
+    if (timing_this_frame_ && skip_ps_mode_ && !ps_seen_.empty() && (frame_ / 15) % 2 == 1)
+      skip_key_ = ps_seen_[skip_next_++ % ps_seen_.size()];
+    gpu_skip_key_[c.frame_index] = skip_key_;
     if (timing_this_frame_) {
       VkCommandBuffer pre = c.Current().pre;
       vkCmdResetQueryPool(pre, gpu_queries_[c.frame_index], 0, kMaxTimedPasses + 2);
@@ -1168,7 +1384,7 @@ VsEntry* Renderer::GetVertexShaderSlow(uint32_t object) {
   auto e = std::make_unique<VsEntry>();
   e->key = key;
   e->hlsl = TranslateXenosShader(ucode.data(), uint32_t(ucode.size()), false, {}, e->info);
-  if (low_quality_) e->hlsl = PlainMultiply(std::move(e->hlsl));
+  if (plain_mul_) e->hlsl = PlainMultiply(std::move(e->hlsl));
   if (dump_hlsl_) {
     char name[64];
     snprintf(name, sizeof(name), "vs_%016llx.hlsl", static_cast<unsigned long long>(key));
@@ -1193,7 +1409,31 @@ VkShaderModule Renderer::VsModule(VsEntry* e, VsVariant v, uint32_t varyings) {
   hlsl += "XVSLink main(uint id : SV_VertexID) {\n  XVSOut f = ";
   hlsl += v == VsVariant::kNormal ? "xvmain" : "xventry";
   hlsl += "(id);\n  XVSLink l;\n  l.pos = f.pos;\n  for (int i = 0; i < " + n + "; ++i) l.o[i] = f.o[i];\n  l.pts = f.pts;\n  return l;\n}\n";
+  if (scalarize_) hlsl = ScalarizeRegisters(std::move(hlsl));
+  if (fast_tex_) hlsl = FastTexPost(std::move(hlsl));
   m = Module(hlsl, vk::Stage::Vertex, "main", "vertex");
+  return m;
+}
+
+// The pixel shader with this draw's texture decode written in (FindDecodeCalls). A new combination compiles once; its
+// SPIR-V is kept on disk like any other module.
+VkShaderModule Renderer::SpecializedPs(PsEntry* ps, const uint32_t* xf) {
+  uint64_t key = 0x9E3779B97F4A7C15ull;
+  for (const auto& call : ps->decode_calls)
+    for (int k = 0; k < 3; ++k) key = (key ^ DecodeBits(k, xf[call.words[k]])) * 0x100000001B3ull;
+  auto it = ps->variants.find(key);
+  if (it != ps->variants.end()) return it->second;
+  std::string hlsl = ps->spec_hlsl;
+  for (const auto& call : ps->decode_calls) {
+    char lit[96];
+    snprintf(lit, sizeof(lit), "xtexpost(tr, 0x%08Xu, 0x%08Xu, 0x%08Xu)", DecodeBits(0, xf[call.words[0]]),
+             DecodeBits(1, xf[call.words[1]]), DecodeBits(2, xf[call.words[2]]));
+    for (size_t at = hlsl.find(call.text); at != std::string::npos; at = hlsl.find(call.text, at + 1))
+      hlsl.replace(at, call.text.size(), lit);
+  }
+  VkShaderModule m = Module(hlsl, vk::Stage::Fragment, "main", "pixel variant");
+  if (!m) m = ps->module;
+  ps->variants[key] = m;
   return m;
 }
 
@@ -1217,7 +1457,7 @@ PsEntry* Renderer::GetPixelShaderSlow(uint32_t object, uint32_t param_gen_reg) {
   TranslateOptions opt;
   opt.ps_param_gen_reg = param_gen_reg;
   std::string hlsl = TranslateXenosShader(ucode.data(), uint32_t(ucode.size()), true, opt, e->info);
-  if (low_quality_) hlsl = PlainMultiply(std::move(hlsl));
+  if (plain_mul_) hlsl = PlainMultiply(std::move(hlsl));
   if (dump_hlsl_) {
     char name[64];
     snprintf(name, sizeof(name), "ps_%016llx.hlsl", static_cast<unsigned long long>(key));
@@ -1225,6 +1465,13 @@ PsEntry* Renderer::GetPixelShaderSlow(uint32_t object, uint32_t param_gen_reg) {
   }
   e->inputs = PixelInputs(hlsl);
   hlsl = TrimPixelInputs(std::move(hlsl), e->inputs);
+  if (scalarize_) hlsl = ScalarizeRegisters(std::move(hlsl));
+  if (fast_tex_) hlsl = FastTexPost(std::move(hlsl));
+  if (exp_lod0_ || exp_notexpost_) hlsl = ShaderExperiments(std::move(hlsl), exp_lod0_, exp_notexpost_);
+  if (spec_tex_) {
+    FindDecodeCalls(hlsl, e->decode_calls);
+    if (!e->decode_calls.empty()) e->spec_hlsl = hlsl;
+  }
   e->module = Module(hlsl, vk::Stage::Fragment, "main", "pixel");
   PsEntry* r = e->module ? e.get() : nullptr;
   ps_cache_[key] = std::move(e);
@@ -1816,8 +2063,8 @@ VkSampler Renderer::GetSampler(const TexFetch& f, const TextureBinding& b, bool 
   uint32_t mip = b.mip != 0xFF ? b.mip : f.mip_filter();
   uint32_t aniso = b.aniso != 0xFF ? b.aniso : f.aniso_filter();
   VkSamplerCreateInfo d{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-  if (low_quality_ && mip == 1) mip = 0;
-  if (aniso >= 2 && aniso <= 5 && linear && c.features.samplerAnisotropy && !low_quality_) {
+  if (cheap_filter_ && mip == 1) mip = 0;
+  if (aniso >= 2 && aniso <= 5 && linear && c.features.samplerAnisotropy && !cheap_filter_) {
     d.magFilter = d.minFilter = VK_FILTER_LINEAR;
     d.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
     d.anisotropyEnable = VK_TRUE;
@@ -2078,6 +2325,13 @@ void Renderer::Draw(uint32_t device, uint32_t prim, std::vector<uint32_t>& vids,
   uint32_t ps_object = LoadV(device + dev::kPixelShader);
   PsEntry* ps = ps_object ? GetPixelShader(ps_object, param_gen) : nullptr;
   if (ps_object && !ps) return skip("pixel shader");
+  if (skip_ps_mode_ && ps) {
+    if (std::find(ps_seen_.begin(), ps_seen_.end(), ps->key) == ps_seen_.end()) ps_seen_.push_back(ps->key);
+    if (ps->key == skip_key_) {
+      ++skip_draws_;
+      return;
+    }
+  }
   const VsVariant variant = kind == Kind::kRects ? VsVariant::kRect : kind == Kind::kPoints ? VsVariant::kPoint : VsVariant::kNormal;
   VkShaderModule vs_module = VsModule(vs, variant, ps ? ps->inputs : 1);
   if (!vs_module) return skip("vertex shader module");
@@ -2247,7 +2501,7 @@ void Renderer::Draw(uint32_t device, uint32_t prim, std::vector<uint32_t>& vids,
   PipelineKey key;
   std::memset(&key, 0, sizeof(key));
   key.vs = vs_module;
-  key.ps = ps ? ps->module : VK_NULL_HANDLE;
+  key.ps = ps ? (ps->decode_calls.empty() ? ps->module : SpecializedPs(ps, st.xf)) : VK_NULL_HANDLE;
   uint32_t ps_writes = ps ? ps->info.color_written : 0;
   uint32_t color_mask = Reg(device, 0x2104);
   key.a2c = (colorcontrol >> 4) & 1;

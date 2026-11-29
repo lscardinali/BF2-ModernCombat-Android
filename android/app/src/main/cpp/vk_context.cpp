@@ -172,12 +172,14 @@ bool Context::Init(SDL_Window* window) {
         // a pool per frame: the present thread finishes one frame's commands while the render thread records the next,
         // and a command pool may only be used by one thread at a time
         VK_CHECK(vkCreateCommandPool(device, &pci, nullptr, &f.pool));
+        VK_CHECK(vkCreateCommandPool(device, &pci, nullptr, &f.cmd_pool));
         VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         ai.commandPool = f.pool;
         ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         ai.commandBufferCount = 1;
-        VK_CHECK(vkAllocateCommandBuffers(device, &ai, &f.cmd));
         VK_CHECK(vkAllocateCommandBuffers(device, &ai, &f.pre));
+        ai.commandPool = f.cmd_pool;
+        VK_CHECK(vkAllocateCommandBuffers(device, &ai, &f.cmd));
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         VK_CHECK(vkCreateFence(device, &fi, nullptr, &f.done));
@@ -433,6 +435,7 @@ void Context::Shutdown() {
         for (auto& r : f.release) r();
         f.release.clear();
         vkDestroyCommandPool(device, f.pool, nullptr);
+        vkDestroyCommandPool(device, f.cmd_pool, nullptr);
         vkDestroyFence(device, f.done, nullptr);
         vkDestroySemaphore(device, f.acquired, nullptr);
         vkDestroySemaphore(device, f.rendered, nullptr);

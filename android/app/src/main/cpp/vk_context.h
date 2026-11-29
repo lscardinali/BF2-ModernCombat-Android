@@ -25,7 +25,8 @@ namespace vk {
 constexpr uint32_t kFramesInFlight = 2;
 
 struct Frame {
-    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;      // pre's
+    VkCommandPool cmd_pool = VK_NULL_HANDLE;  // cmd's: the recording thread fills cmd while the game thread records pre
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkCommandBuffer pre = VK_NULL_HANDLE;    // runs before cmd: uploads and first layouts, so they need no pass to end
     VkFence done = VK_NULL_HANDLE;           // signalled when this frame's commands finished

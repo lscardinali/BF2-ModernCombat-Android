@@ -440,6 +440,144 @@ index 47f8765..6eed6a0 100644
      address += 16; output += 16; bytes -= 16;
    }
  }
+diff --git a/project/src/native_gpu/xenos_hlsl.cpp b/project/src/native_gpu/xenos_hlsl.cpp
+index 94c460a..d921928 100644
+--- a/project/src/native_gpu/xenos_hlsl.cpp
++++ b/project/src/native_gpu/xenos_hlsl.cpp
+@@ -116,8 +116,14 @@ class Translator {
+   void EmitVfetch(const uint32_t* w);
+   void EmitTfetch(const uint32_t* w);
+   std::string BoolConst(uint32_t index) const {
++    info_.bools_used[(index >> 5) & 7] |= 1u << (index & 31);
++    if (opt_.bools) return BoolValue(index) ? "1u" : "0u";
+     return Fmt("((xb[%u].%c >> %uu) & 1u)", index >> 7, kComp[(index >> 5) & 3], index & 31);
+   }
++  bool BoolValue(uint32_t index) const { return (opt_.bools[(index >> 5) & 7] >> (index & 31)) & 1u; }
++  // The control flow instructions the given boolean constants run through, in order (exec-type only), or empty when
++  // the path depends on something else (predicate, loop) or doesn't end.
++  std::vector<uint32_t> ResolveFlow() const;
+   std::string LoopConst(uint32_t id) const {
+     return Fmt("xl[%u].%c", id >> 2, kComp[id & 3]);
+   }
+@@ -203,8 +209,18 @@ void Translator::Scan() {
+   }
+   cf_count_ = pair_bound * 2;
+   labels_.insert(0);
++  bool flow_on_bools = true;
+   for (uint32_t i = 0; i < cf_count_; ++i) {
+     Cf cf = GetCf(i);
++    if (cf.op() == kLoopStart || cf.op() == kLoopEnd) flow_on_bools = false;
++    if (cf.op() == kCondJmp || cf.op() == kCondCall) {
++      if (Bits(cf.w0, 14, 1)) {
++        flow_on_bools = false;  // predicate
++      } else if (!Bits(cf.w0, 13, 1)) {
++        uint32_t b = Bits(cf.w1, 2, 8);
++        info_.bools_used[(b >> 5) & 7] |= 1u << (b & 31);
++      }
++    }
+     switch (cf.op()) {
+       case kLoopStart:
+       case kLoopEnd:
+@@ -227,6 +243,7 @@ void Translator::Scan() {
+         break;
+     }
+   }
++  info_.flow_on_bools = needs_state_machine_ && flow_on_bools;
+ }
+ 
+ uint32_t Translator::TextureBindingIndex(uint32_t slot, uint32_t dim, const uint32_t* w) {
+@@ -934,6 +951,47 @@ void Translator::EmitExec(uint32_t address, uint32_t count, uint32_t sequence) {
+   }
+ }
+ 
++std::vector<uint32_t> Translator::ResolveFlow() const {
++  std::vector<uint32_t> path;
++  if (!info_.flow_on_bools) return path;
++  std::vector<uint32_t> calls;
++  uint32_t pc = 0;
++  for (int steps = 0; pc < cf_count_; ++steps) {
++    if (steps > 4096) return {};
++    Cf cf = GetCf(pc);
++    const uint32_t op = cf.op();
++    if (op == kCondJmp || op == kCondCall) {
++      bool take = Bits(cf.w0, 13, 1) || BoolValue(Bits(cf.w1, 2, 8)) == bool(Bits(cf.w1, 10, 1));
++      if (!take) {
++        ++pc;
++        continue;
++      }
++      if (op == kCondCall) {
++        if (calls.size() >= 4) return {};
++        calls.push_back(pc + 1);
++      }
++      pc = Bits(cf.w0, 0, 13);
++      continue;
++    }
++    if (op == kReturn) {
++      if (calls.empty()) {
++        ++pc;
++      } else {
++        pc = calls.back();
++        calls.pop_back();
++      }
++      continue;
++    }
++    if (op == kLoopStart || op == kLoopEnd) return {};
++    path.push_back(pc);
++    if (op == kExecEnd) return path;
++    if ((op == kCondExecEnd || op == kCondExecPredCleanEnd) && BoolValue(Bits(cf.w1, 2, 8)) == bool(Bits(cf.w1, 10, 1)))
++      return path;
++    ++pc;
++  }
++  return path;
++}
++
+ void Translator::EmitCf(uint32_t index, bool sm) {
+   Cf cf = GetCf(index);
+   uint32_t op = cf.op();
+@@ -1132,7 +1190,16 @@ std::string Translator::Run() {
+ 
+   // Body first (collects texture bindings), header after.
+   bool sm = needs_state_machine_;
+-  if (sm) {
++  std::vector<uint32_t> path;
++  if (sm && opt_.bools) path = ResolveFlow();
++  if (!path.empty()) {
++    // The path the draw's boolean constants take, straight: no state machine.
++    Line("do {");
++    ++indent_;
++    for (uint32_t i : path) EmitCf(i, false);
++    --indent_;
++    Line("} while (false);");
++  } else if (sm) {
+     Line("uint pc = 0u;");
+     Line("[loop] while (pc != 0xFFFFu) {");
+     ++indent_;
+diff --git a/project/src/native_gpu/xenos_hlsl.h b/project/src/native_gpu/xenos_hlsl.h
+index 863094a..dd533ea 100644
+--- a/project/src/native_gpu/xenos_hlsl.h
++++ b/project/src/native_gpu/xenos_hlsl.h
+@@ -41,6 +41,10 @@ struct ShaderInfo {
+   uint32_t interp_written = 0;  // vertex: o0..o15 mask
+   uint32_t reg_count = 0;
+   uint32_t const_count = 0;  // float constants read: c[0, const_count); 256 with relative addressing
++  // Control flow: boolean constants it reads (bit b of word b >> 5, as XState::xb), and whether every jump and call
++  // depends only on them (no predicate, no loop), so TranslateOptions::bools can turn it into straight-line code.
++  uint32_t bools_used[8] = {};
++  bool flow_on_bools = false;
+ };
+ 
+ struct TranslateOptions {
+@@ -48,6 +52,10 @@ struct TranslateOptions {
+   uint32_t ps_param_gen_reg = ~0u;
+   // Preserve Xenos 20e4 precision before host depth testing/writes.
+   bool depth20e4 = false;
++  // The draw's boolean constants (8 dwords, as XState::xb), or null. With them, a shader whose jumps and calls depend
++  // only on boolean constants (ShaderInfo::flow_on_bools) is emitted as the straight-line path those values take,
++  // and its conditional execs test literals; the GPU then runs no state machine.
++  const uint32_t* bools = nullptr;
+ };
+ 
+ // `ucode` is in host byte order. Returns HLSL with entry point "main".
 diff --git a/project/src/script_input.h b/project/src/script_input.h
 index e8b654d..ed4cc96 100644
 --- a/project/src/script_input.h

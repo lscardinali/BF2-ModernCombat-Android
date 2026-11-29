@@ -455,6 +455,11 @@ struct PsEntry {
   };
   std::vector<DecodeCall> decode_calls;
   std::unordered_map<uint64_t, VkShaderModule> variants;
+  // Control flow on boolean constants only (ShaderInfo::flow_on_bools): the microcode, kept to translate a straight-line
+  // variant per combination of the boolean constants it reads (Renderer::FlowVariant).
+  std::vector<uint32_t> ucode;
+  uint32_t param_gen = 0;
+  std::unordered_map<uint64_t, std::unique_ptr<PsEntry>> flow_variants;
 };
 
 // The fetch-constant bits xtexpost reads: d0's sign modes, d1's format, d3's swizzle and exponent.
@@ -568,7 +573,12 @@ uint32_t TexelBytes(VkFormat f) {
   }
 }
 
+// user/rt32: 2_10_10_10_FLOAT targets (the scene) in 32 bits, B10G11R11 float, instead of 64-bit RGBA16F: half the
+// bandwidth and tile memory. No alpha (the guest format has 2 bits): a resolve of it reads alpha 1.
+bool g_rt32 = false;
+
 VkFormat ColorFormat(uint32_t f) {
+  if (g_rt32 && (f == 3 || f == 12)) return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
   switch (f) {
     case 0:
     case 1: return VK_FORMAT_R8G8B8A8_UNORM;
@@ -761,6 +771,12 @@ class Renderer {
   VsEntry* GetVertexShaderSlow(uint32_t object);
   PsEntry* GetPixelShader(uint32_t object, uint32_t param_gen_reg);
   PsEntry* GetPixelShaderSlow(uint32_t object, uint32_t param_gen_reg);
+  // Translation and the HLSL passes of a pixel shader into e (with the draw's boolean constants, or null).
+  bool BuildPixelShader(PsEntry& e, const std::vector<uint32_t>& ucode, uint32_t param_gen_reg, const uint32_t* bools);
+  // The straight-line variant of ps for the draw's boolean constants (user/no_flow_spec: off).
+  PsEntry* FlowVariant(PsEntry* ps, uint32_t device);
+  bool flow_spec_ = true;
+  uint32_t stat_flow_variants_ = 0;
   // (shader object, vertex declaration) -> entry, for this frame: spares hashing the microcode on every draw
   std::unordered_map<uint64_t, VsEntry*> vs_memo_;
   struct {
@@ -1059,6 +1075,11 @@ bool Renderer::Init() {
   plain_mul_ = low_quality_ || std::filesystem::exists(g_user_dir / "plain_mul");
   no_late_sync_ = std::filesystem::exists(g_user_dir / "no_late_sync");
   record_thread_ = !std::filesystem::exists(g_user_dir / "no_record_thread");
+  flow_spec_ = !std::filesystem::exists(g_user_dir / "no_flow_spec");
+  if (!flow_spec_) REXLOG_INFO("bf2native: no straight-line pixel shader variants (user/no_flow_spec)");
+  g_rt32 = std::filesystem::exists(g_user_dir / "rt32") &&
+           (FormatFeatures(VK_FORMAT_B10G11R11_UFLOAT_PACK32) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT);
+  if (g_rt32) REXLOG_INFO("bf2native: 2_10_10_10_FLOAT targets as B10G11R11 (user/rt32)");
   REXLOG_INFO("bf2native: commands recorded {}", record_thread_ ? "on the present thread" : "on the game thread (user/no_record_thread)");
   depth_discard_ = std::filesystem::exists(g_user_dir / "depth_discard");
   full_barrier_ = std::filesystem::exists(g_user_dir / "full_barrier");
@@ -1743,27 +1764,60 @@ PsEntry* Renderer::GetPixelShaderSlow(uint32_t object, uint32_t param_gen_reg) {
   if (it != ps_cache_.end()) return it->second->module ? it->second.get() : nullptr;
   auto e = std::make_unique<PsEntry>();
   e->key = key;
+  BuildPixelShader(*e, ucode, param_gen_reg, nullptr);
+  if (flow_spec_ && e->module && e->info.flow_on_bools) {
+    e->ucode = ucode;
+    e->param_gen = param_gen_reg;
+  }
+  PsEntry* r = e->module ? e.get() : nullptr;
+  ps_cache_[key] = std::move(e);
+  return r;
+}
+
+bool Renderer::BuildPixelShader(PsEntry& e, const std::vector<uint32_t>& ucode, uint32_t param_gen_reg, const uint32_t* bools) {
   TranslateOptions opt;
   opt.ps_param_gen_reg = param_gen_reg;
-  std::string hlsl = TranslateXenosShader(ucode.data(), uint32_t(ucode.size()), true, opt, e->info);
+  opt.bools = bools;
+  std::string hlsl = TranslateXenosShader(ucode.data(), uint32_t(ucode.size()), true, opt, e.info);
   if (plain_mul_) hlsl = PlainMultiply(std::move(hlsl));
   if (dump_hlsl_) {
-    char name[64];
-    snprintf(name, sizeof(name), "ps_%016llx.hlsl", static_cast<unsigned long long>(key));
+    char name[80];
+    snprintf(name, sizeof(name), bools ? "ps_%016llx_flow_%08x.hlsl" : "ps_%016llx.hlsl", static_cast<unsigned long long>(e.key),
+             unsigned(XXH3_64bits(hlsl.data(), hlsl.size())));
     std::ofstream(cache_dir_ / name, std::ios::binary) << hlsl;
   }
-  e->inputs = PixelInputs(hlsl);
-  hlsl = TrimPixelInputs(std::move(hlsl), e->inputs);
+  e.inputs = PixelInputs(hlsl);
+  hlsl = TrimPixelInputs(std::move(hlsl), e.inputs);
   if (scalarize_) hlsl = ScalarizeRegisters(std::move(hlsl));
   if (fast_tex_) hlsl = FastTexPost(std::move(hlsl));
   if (exp_lod0_ || exp_notexpost_) hlsl = ShaderExperiments(std::move(hlsl), exp_lod0_, exp_notexpost_);
   if (spec_tex_) {
-    FindDecodeCalls(hlsl, e->decode_calls);
-    if (!e->decode_calls.empty()) e->spec_hlsl = hlsl;
+    FindDecodeCalls(hlsl, e.decode_calls);
+    if (!e.decode_calls.empty()) e.spec_hlsl = hlsl;
   }
-  e->module = Module(hlsl, vk::Stage::Fragment, "main", "pixel");
-  PsEntry* r = e->module ? e.get() : nullptr;
-  ps_cache_[key] = std::move(e);
+  e.module = Module(hlsl, vk::Stage::Fragment, "main", bools ? "pixel flow variant" : "pixel");
+  return e.module != VK_NULL_HANDLE;
+}
+
+// Xbox shaders branch on boolean constants (lights on or off, features), which the translator otherwise turns into a
+// `while (pc) switch (pc)` state machine. The draw's constants are known, so the path they take is translated as
+// straight-line code: one variant per combination of the constants the shader reads.
+PsEntry* Renderer::FlowVariant(PsEntry* ps, uint32_t device) {
+  uint32_t bools[8];
+  const uint8_t* d = Virt(device);
+  uint64_t key = 0x9E3779B97F4A7C15ull;
+  for (int i = 0; i < 8; ++i) {
+    bools[i] = Be32(d + dev::kBoolLoopConstants + i * 4) & ps->info.bools_used[i];
+    key = (key ^ bools[i]) * 0x100000001B3ull;
+  }
+  auto it = ps->flow_variants.find(key);
+  if (it != ps->flow_variants.end()) return it->second ? it->second.get() : ps;
+  auto v = std::make_unique<PsEntry>();
+  v->key = ps->key;  // timed as the same shader (user/skip_ps)
+  if (!BuildPixelShader(*v, ps->ucode, ps->param_gen, bools)) v.reset();
+  if (v) ++stat_flow_variants_;
+  PsEntry* r = v ? v.get() : ps;
+  ps->flow_variants[key] = std::move(v);
   return r;
 }
 
@@ -2678,6 +2732,7 @@ void Renderer::Draw(uint32_t device, uint32_t prim, std::vector<uint32_t>& vids,
   uint32_t ps_object = LoadV(device + dev::kPixelShader);
   PsEntry* ps = ps_object ? GetPixelShader(ps_object, param_gen) : nullptr;
   if (ps_object && !ps) return skip("pixel shader");
+  if (ps && !ps->ucode.empty()) ps = FlowVariant(ps, device);
   if (skip_ps_mode_ && ps) {
     if (std::find(ps_seen_.begin(), ps_seen_.end(), ps->key) == ps_seen_.end()) ps_seen_.push_back(ps->key);
     if (ps->key == skip_key_) {
@@ -3395,6 +3450,7 @@ void Renderer::Swap(uint32_t device, uint32_t front_texture) {
                 stat_rewrites_, stat_late_, (stat_hashed_ / frames_done) >> 20, (stat_skipped_ / frames_done) >> 20);
     stat_rewrites_ = stat_late_ = 0;
     stat_hashed_ = stat_skipped_ = 0;
+    if (stat_flow_variants_) REXLOG_INFO("bf2native: {} straight-line pixel shader variants so far", stat_flow_variants_);
     if (depth_discard_ || depth_mispredicts_)
       REXLOG_INFO("bf2native: depth stores skipped {} a frame, {} wrong guesses so far", stat_depth_discards_ / frames_done,
                   depth_mispredicts_);

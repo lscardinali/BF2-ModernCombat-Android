@@ -778,6 +778,20 @@ class Renderer {
   PsEntry* FlowVariant(PsEntry* ps, uint32_t device);
   bool flow_spec_ = true;
   uint32_t stat_flow_variants_ = 0;
+  // Variants are compiled on a thread of their own: until one is ready, draws use the shader as translated (same picture,
+  // slower), so a new combination costs no frame time.
+  struct FlowJob {
+    PsEntry* base;
+    uint64_t key;
+    uint32_t bools[8];
+    std::unique_ptr<PsEntry> result;
+  };
+  std::thread flow_thread_;
+  std::mutex flow_mutex_;
+  std::condition_variable flow_cv_;
+  std::deque<FlowJob> flow_jobs_, flow_done_;
+  void FlowThread();
+  void CollectFlowVariants();
   // (shader object, vertex declaration) -> entry, for this frame: spares hashing the microcode on every draw
   std::unordered_map<uint64_t, VsEntry*> vs_memo_;
   struct {
@@ -1439,6 +1453,7 @@ void Renderer::BeginFrame() {
   vs_raw_count_ = ps_raw_count_ = 0;
   state_valid_ = false;
   set_valid_ = false;
+  CollectFlowVariants();
   rec_.first = true;  // the command buffer was begun: the recording thread's bindings are gone
 }
 
@@ -1812,14 +1827,49 @@ PsEntry* Renderer::FlowVariant(PsEntry* ps, uint32_t device) {
     key = (key ^ bools[i]) * 0x100000001B3ull;
   }
   auto it = ps->flow_variants.find(key);
-  if (it != ps->flow_variants.end()) return it->second ? it->second.get() : ps;
-  auto v = std::make_unique<PsEntry>();
-  v->key = ps->key;  // timed as the same shader (user/skip_ps)
-  if (!BuildPixelShader(*v, ps->ucode, ps->param_gen, bools)) v.reset();
-  if (v) ++stat_flow_variants_;
-  PsEntry* r = v ? v.get() : ps;
-  ps->flow_variants[key] = std::move(v);
-  return r;
+  if (it != ps->flow_variants.end()) return it->second ? it->second.get() : ps;  // null: being compiled, or failed
+  ps->flow_variants[key] = nullptr;
+  FlowJob job{ps, key, {}, nullptr};
+  std::memcpy(job.bools, bools, sizeof(bools));
+  {
+    std::lock_guard lock(flow_mutex_);
+    if (!flow_thread_.joinable()) flow_thread_ = std::thread([this] { FlowThread(); });
+    flow_jobs_.push_back(std::move(job));
+  }
+  flow_cv_.notify_one();
+  return ps;
+}
+
+void Renderer::FlowThread() {
+  for (;;) {
+    FlowJob job;
+    {
+      std::unique_lock lock(flow_mutex_);
+      flow_cv_.wait(lock, [&] { return !flow_jobs_.empty(); });
+      job = std::move(flow_jobs_.front());
+      flow_jobs_.pop_front();
+    }
+    // the base entry's microcode and options don't change once it is made; BuildPixelShader only reads the renderer's
+    // switches and writes the disk cache
+    auto v = std::make_unique<PsEntry>();
+    v->key = job.base->key;  // timed as the same shader (user/skip_ps)
+    if (BuildPixelShader(*v, job.base->ucode, job.base->param_gen, job.bools)) job.result = std::move(v);
+    std::lock_guard lock(flow_mutex_);
+    flow_done_.push_back(std::move(job));
+  }
+}
+
+// Game thread, at a frame's start: compiled variants take over from the next draw.
+void Renderer::CollectFlowVariants() {
+  std::deque<FlowJob> done;
+  {
+    std::lock_guard lock(flow_mutex_);
+    done.swap(flow_done_);
+  }
+  for (FlowJob& job : done) {
+    if (job.result) ++stat_flow_variants_;
+    job.base->flow_variants[job.key] = std::move(job.result);
+  }
 }
 
 // --- Render targets ----------------------------------------------------------------------------

@@ -918,6 +918,20 @@ class Renderer {
   void Replay(RecBatch& b);
   VkPipeline rec_pipeline_ = VK_NULL_HANDLE;  // recording thread's bound pipeline and set
   VkDescriptorSet rec_set_ = VK_NULL_HANDLE;
+  // The recording thread's last dynamic state and descriptor offsets: a tile-based GPU replays each draw's state for every
+  // bin, so only what changed is recorded. Reset with the command buffer (RecBatch::first) and after recorded functions.
+  struct RecDynamic {
+    bool valid = false;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    uint32_t dyn[4] = {};
+    VkViewport viewport{};
+    VkRect2D scissor{};
+    float blend[4] = {};
+    uint32_t srm = 0;
+    float bias_constant = 0, bias_slope = 0;
+    VkDeviceSize index_offset = ~VkDeviceSize(0);
+  } rec_dyn_;
+  bool no_state_skip_ = false;  // user/no_state_skip: every draw records all of its state
   bool set_valid_ = false;  // game thread: the last draw's SetKeys are in a set (last_vs_, last_ps_)
   VkPipeline present_pipeline_ = VK_NULL_HANDLE;
   bool low_quality_ = false;  // no anisotropy, nearest mips, the game's multiply without its 0 * x rule
@@ -1090,6 +1104,7 @@ bool Renderer::Init() {
   plain_mul_ = low_quality_ || std::filesystem::exists(g_user_dir / "plain_mul");
   no_late_sync_ = std::filesystem::exists(g_user_dir / "no_late_sync");
   record_thread_ = !std::filesystem::exists(g_user_dir / "no_record_thread");
+  no_state_skip_ = std::filesystem::exists(g_user_dir / "no_state_skip");
   flow_spec_ = !std::filesystem::exists(g_user_dir / "no_flow_spec");
   if (!flow_spec_) REXLOG_INFO("bf2native: no straight-line pixel shader variants (user/no_flow_spec)");
   g_rt32 = !std::filesystem::exists(g_user_dir / "no_rt32") &&
@@ -1232,6 +1247,7 @@ void Renderer::Replay(RecBatch& b) {
   if (b.first) {
     rec_pipeline_ = VK_NULL_HANDLE;
     rec_set_ = VK_NULL_HANDLE;
+    rec_dyn_.valid = false;
   }
   const uint8_t* bytes = b.bytes.data();
   for (size_t pos = 0; pos < b.bytes.size();) {
@@ -1342,25 +1358,51 @@ void Renderer::Replay(RecBatch& b) {
           add_stage(keys[1], vk::kBindPsTex, vk::kBindPsSmp);
           vkUpdateDescriptorSets(dev(), uint32_t(writes.size()), writes.data(), 0, nullptr);
         }
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &rec_set_, 4, r.dyn);
-        vkCmdSetViewport(cmd, 0, 1, &r.viewport);
-        vkCmdSetScissor(cmd, 0, 1, &r.scissor);
-        vkCmdSetBlendConstants(cmd, r.blend);
-        vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, r.srm & 0xFF);
-        vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, (r.srm >> 8) & 0xFF);
-        vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, (r.srm >> 16) & 0xFF);
-        vkCmdSetDepthBias(cmd, r.bias_constant, 0.0f, r.bias_slope);
+        RecDynamic& d = rec_dyn_;
+        const bool all = !d.valid || no_state_skip_;
+        if (all || d.set != rec_set_ || std::memcmp(d.dyn, r.dyn, sizeof(d.dyn)) != 0) {
+          vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &rec_set_, 4, r.dyn);
+          d.set = rec_set_;
+          std::memcpy(d.dyn, r.dyn, sizeof(d.dyn));
+        }
+        if (all || std::memcmp(&d.viewport, &r.viewport, sizeof(r.viewport)) != 0) {
+          vkCmdSetViewport(cmd, 0, 1, &r.viewport);
+          d.viewport = r.viewport;
+        }
+        if (all || std::memcmp(&d.scissor, &r.scissor, sizeof(r.scissor)) != 0) {
+          vkCmdSetScissor(cmd, 0, 1, &r.scissor);
+          d.scissor = r.scissor;
+        }
+        if (all || std::memcmp(d.blend, r.blend, sizeof(r.blend)) != 0) {
+          vkCmdSetBlendConstants(cmd, r.blend);
+          std::memcpy(d.blend, r.blend, sizeof(d.blend));
+        }
+        if (all || ((d.srm ^ r.srm) & 0xFF)) vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, r.srm & 0xFF);
+        if (all || ((d.srm ^ r.srm) & 0xFF00)) vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, (r.srm >> 8) & 0xFF);
+        if (all || ((d.srm ^ r.srm) & 0xFF0000)) vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, (r.srm >> 16) & 0xFF);
+        d.srm = r.srm;
+        if (all || d.bias_constant != r.bias_constant || d.bias_slope != r.bias_slope) {
+          vkCmdSetDepthBias(cmd, r.bias_constant, 0.0f, r.bias_slope);
+          d.bias_constant = r.bias_constant;
+          d.bias_slope = r.bias_slope;
+        }
         if (r.expanded) {
           vkCmdDraw(cmd, r.count, 1, 0, 0);
         } else {
-          vkCmdBindIndexBuffer(cmd, index_, r.index_offset, VK_INDEX_TYPE_UINT32);
-          vkCmdDrawIndexed(cmd, r.count, 1, 0, 0, 0);
+          // the index ring is bound once at 0 and each draw starts at its indices: no rebind per draw
+          if (all || d.index_offset != 0) {
+            vkCmdBindIndexBuffer(cmd, index_, 0, VK_INDEX_TYPE_UINT32);
+            d.index_offset = 0;
+          }
+          vkCmdDrawIndexed(cmd, r.count, 1, uint32_t(r.index_offset / 4), 0, 0);
         }
+        d.valid = true;
         break;
       }
       case RecOp::kFunc:
         b.funcs[*reinterpret_cast<const uint32_t*>(p)](cmd, b.slot);
-        rec_pipeline_ = VK_NULL_HANDLE;  // it may bind its own
+        rec_pipeline_ = VK_NULL_HANDLE;  // it may bind its own pipeline, set and state
+        rec_dyn_.valid = false;
         break;
     }
   }

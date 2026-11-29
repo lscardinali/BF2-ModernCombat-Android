@@ -515,6 +515,17 @@ struct PipelineKey {
   uint8_t has_depth_format, pad[3];
 };
 
+// The part of a PipelineKey that extended dynamic state 1 and 2 can't set (shaders, formats, blend, fill, clamp, a2c,
+// topology class): two keys equal here differ only in what could be dynamic.
+PipelineKey StaticPart(const PipelineKey& k) {
+  PipelineKey s = k;
+  s.restart = s.cull = s.front = s.bias = 0;
+  s.depth_test = s.depth_write = s.depth_op = s.stencil = 0;
+  s.f_op = s.f_fail = s.f_pass = s.f_zfail = s.b_op = s.b_fail = s.b_pass = s.b_zfail = 0;
+  s.topology = k.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST || k.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ? 1 : 0;
+  return s;
+}
+
 struct VertexRange {
   uint64_t hash = 0;
   uint32_t seen_frame = 0, ring_offset = 0, changed_frame = 0, captures = 0, checked_draw = 0;
@@ -936,6 +947,10 @@ class Renderer {
     VkDeviceSize index_offset = ~VkDeviceSize(0);
   } rec_dyn_;
   bool no_state_skip_ = false;  // user/no_state_skip: every draw records all of its state
+  // game thread, per frame: pipeline changes between consecutive draws, by cause
+  PipelineKey last_key_{};
+  VkPipeline last_key_pipeline_ = VK_NULL_HANDLE;
+  uint32_t stat_switch_shader_ = 0, stat_switch_dynamic_ = 0, stat_switch_static_ = 0;
   // recording thread, per frame (read approximately by the game thread's log): draws, pipeline binds, descriptor binds,
   // new descriptor sets
   std::atomic<uint32_t> rec_draws_{0}, rec_pipe_binds_{0}, rec_set_binds_{0}, rec_new_sets_{0};
@@ -3215,6 +3230,16 @@ void Renderer::Draw(uint32_t device, uint32_t prim, std::vector<uint32_t>& vids,
 
   VkPipeline pipeline = GetPipeline(key);
   if (!pipeline) return skip("pipeline");
+  if (pipeline != last_key_pipeline_) {
+    if (key.vs != last_key_.vs || key.ps != last_key_.ps) ++stat_switch_shader_;
+    else {
+      PipelineKey a = StaticPart(key), b = StaticPart(last_key_);
+      if (std::memcmp(&a, &b, sizeof(a)) == 0) ++stat_switch_dynamic_;
+      else ++stat_switch_static_;
+    }
+    last_key_ = key;
+    last_key_pipeline_ = pipeline;
+  }
 
   if (Capturing()) {
     REXLOG_INFO("capture: draw {} prim {} n {} vs {:016X} ps {:016X} rt {}x{} c0 {} fmt {} d {} vte {:X} vp {} {} {} {} sc {} {} {} {} mode {:X} dc {:X} cmask {:X} pswr {:X} blend0 {}.{}.{} en {} cc {:X} af {} cull {} front {} up {}",
@@ -3649,6 +3674,9 @@ void Renderer::Swap(uint32_t device, uint32_t front_texture) {
       REXLOG_INFO("bf2native: per frame: {} draws recorded, {} pipeline binds, {} descriptor binds, {} new descriptor sets, {} pipelines",
                   n / frames, rec_pipe_binds_.exchange(0) / frames, rec_set_binds_.exchange(0) / frames, rec_new_sets_.exchange(0) / frames,
                   pipelines_.size());
+      REXLOG_INFO("bf2native: per frame: pipeline changes: {} new shaders, {} only state dynamic state could set, {} other state (blend...)",
+                  stat_switch_shader_ / frames, stat_switch_dynamic_ / frames, stat_switch_static_ / frames);
+      stat_switch_shader_ = stat_switch_dynamic_ = stat_switch_static_ = 0;
     }
     if (stat_flow_variants_) REXLOG_INFO("bf2native: {} straight-line pixel shader variants so far", stat_flow_variants_);
     if (depth_discard_ || depth_mispredicts_)

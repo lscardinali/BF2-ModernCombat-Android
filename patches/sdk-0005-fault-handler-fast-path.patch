@@ -1,0 +1,30 @@
+diff --git a/src/system/mmio_handler.cpp b/src/system/mmio_handler.cpp
+index 2b93005..a602283 100644
+--- a/src/system/mmio_handler.cpp
++++ b/src/system/mmio_handler.cpp
+@@ -402,6 +402,25 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
+     }
+   }
+   if (!range) {
++#if REX_PLATFORM_LINUX
++    // On Linux and Android QueryProtect parses /proc/self/maps: milliseconds per fault, and
++    // write watches fault all the time. Nearly every fault here is a watched page, so the
++    // callback goes first; only a fault it doesn't recognize (another thread lifted the
++    // watch meanwhile, or a real access violation) pays for the protection lookup.
++    if (access_violation_callback_) {
++      if (access_violation_callback_(global_critical_region_.Acquire(),
++                                     access_violation_callback_context_, fault_host_address,
++                                     is_write)) {
++        return true;
++      }
++      auto lock = global_critical_region_.Acquire();
++      memory::PageAccess cur_access;
++      size_t page_length = memory::page_size();
++      memory::QueryProtect(fault_host_address, page_length, cur_access);
++      return cur_access != memory::PageAccess::kNoAccess &&
++             (!is_write || cur_access != memory::PageAccess::kReadOnly);
++    }
++#endif
+     // Recheck if the pages are still protected (race condition - another thread
+     // clears the watch we just hit).
+     // Do this under the lock so we don't introduce another race condition.

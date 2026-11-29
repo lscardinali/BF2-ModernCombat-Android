@@ -5,7 +5,6 @@
 #include "vk_context.h"
 
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_vulkan.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -28,17 +27,13 @@ Context& Get() {
 
 bool Context::Init(SDL_Window* window) {
     window_ = window;
+    if (!OpenVulkan(user_dir.c_str(), internal_dir.c_str(), nullptr)) return false;
 #ifdef _WIN32
     // the SDK's Windows package has SDL built without Vulkan: the surface comes from the window's HWND
     std::vector<const char*> ext = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
 #else
-    if (!SDL_Vulkan_LoadLibrary(nullptr)) {
-        REXLOG_ERROR("vulkan: no loader: {}", SDL_GetError());
-        return false;
-    }
-    Uint32 n_ext = 0;
-    const char* const* sdl_ext = SDL_Vulkan_GetInstanceExtensions(&n_ext);
-    std::vector<const char*> ext(sdl_ext, sdl_ext + n_ext);
+    // our own surface on SDL's window: SDL's Vulkan support would load the system loader again
+    std::vector<const char*> ext = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
 #endif
 
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -49,6 +44,7 @@ bool Context::Init(SDL_Window* window) {
     ici.enabledExtensionCount = uint32_t(ext.size());
     ici.ppEnabledExtensionNames = ext.data();
     VK_CHECK(vkCreateInstance(&ici, nullptr, &instance));
+    LoadInstance(instance);
     if (!CreateSurface()) return false;
 
     uint32_t n = 0;
@@ -78,8 +74,8 @@ bool Context::Init(SDL_Window* window) {
     vkGetPhysicalDeviceProperties(gpu, &props);
     vkGetPhysicalDeviceFeatures(gpu, &features);
     vkGetPhysicalDeviceMemoryProperties(gpu, &memory);
-    REXLOG_INFO("vulkan: {}, API {}.{}.{}, driver {:08X}", props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion),
-         VK_API_VERSION_MINOR(props.apiVersion), VK_API_VERSION_PATCH(props.apiVersion), props.driverVersion);
+    REXLOG_INFO("vulkan: {}, API {}.{}.{}, driver {:08X} ({})", props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion),
+         VK_API_VERSION_MINOR(props.apiVersion), VK_API_VERSION_PATCH(props.apiVersion), props.driverVersion, DriverName());
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -158,10 +154,7 @@ bool Context::Init(SDL_Window* window) {
     dci.pEnabledFeatures = &want;
     VK_CHECK(vkCreateDevice(gpu, &dci, nullptr, &device));
     features = want;
-    if (!LoadDynamicRendering(device, core13)) {
-        REXLOG_ERROR("vulkan: the driver lacks the dynamic rendering commands");
-        return false;
-    }
+    if (!LoadDevice(device, core13)) return false;
     vkGetDeviceQueue(device, queue_family, 0, &queue);
 
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -195,10 +188,14 @@ bool Context::CreateSurface() {
     VkWin32SurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
     sci.hinstance = GetModuleHandleW(nullptr);
     sci.hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
-    return vkCreateWin32SurfaceKHR(instance, &sci, nullptr, &surface) == VK_SUCCESS;
+    auto create = reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(vkGetInstanceProcAddr(instance, "vkCreateWin32SurfaceKHR"));
+    return create && create(instance, &sci, nullptr, &surface) == VK_SUCCESS;
 #else
-    if (!SDL_Vulkan_CreateSurface(window_, instance, nullptr, &surface)) {
-        REXLOG_ERROR("vulkan: no surface: {}", SDL_GetError());
+    VkAndroidSurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
+    sci.window = static_cast<ANativeWindow*>(
+        SDL_GetPointerProperty(SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
+    if (!sci.window || vkCreateAndroidSurfaceKHR(instance, &sci, nullptr, &surface) != VK_SUCCESS) {
+        REXLOG_ERROR("vulkan: no surface on the window");
         surface = VK_NULL_HANDLE;
         return false;
     }

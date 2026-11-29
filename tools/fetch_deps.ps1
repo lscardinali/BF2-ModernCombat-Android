@@ -21,6 +21,9 @@ function Checkout($url, $dir, $commit) {
 Checkout https://github.com/batatinhafcbatatinha-pixel/bf2-modern-combat-pc "$TP\bf2-modern-combat-pc" f2b236b20c36deb74a7aaba1b45c8c50b8aea1e5
 # rexglue-sdk: BSD-3, at the nightly the port pins (kit.json)
 Checkout https://github.com/rexglue/rexglue-sdk "$TP\rexglue-sdk" bd833a2ab69d305f99ddf57418fc38ffec8af93d
+# libadrenotools: BSD-2, runs a custom GPU driver (Turnip) in the app (android/app/src/main/cpp/vk_dispatch.cpp)
+Checkout https://github.com/bylaws/libadrenotools "$TP\libadrenotools" 8fae8ce254dfc1344527e05301e43f37dea2df80
+git -C "$TP\libadrenotools" -c core.autocrlf=false submodule update --init --depth 1 lib/linkernsbypass
 # the submodules an Android build uses; catch2, moltenvk, vulkan-loader, dxc and tracy's server are left out
 $subs = 'cli11','libmspack','FFmpeg','tomlplusplus','simde','xxHash','spdlog','fmt','utfcpp','imgui','sdl3','inja',
         'o1heap','vulkan-headers','vulkan-memory-allocator','spirv-headers','spirv-tools','glslang','tracy'

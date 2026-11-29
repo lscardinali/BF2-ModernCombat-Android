@@ -20,12 +20,12 @@ set(CMAKE_POLICY_VERSION_MINIMUM 3.5)  # glslang asks for less than CMake 4 stil
 add_subdirectory(${SDK_THIRDPARTY}/glslang ${CMAKE_BINARY_DIR}/glslang EXCLUDE_FROM_ALL)
 
 add_executable(bf2mc ${APP}/app_main.cpp ${APP}/perf_hint.cpp ${APP}/vk_context.cpp ${APP}/vk_shaders.cpp
-    ${APP}/vk_renderer.cpp ${APP}/vk_loader13.cpp
+    ${APP}/vk_renderer.cpp ${APP}/vk_dispatch.cpp
     ${BF2_PORT}/native_gpu/textures.cpp ${BF2_PORT}/native_gpu/xenos_hlsl.cpp
     ${SDK_THIRDPARTY}/glslang/StandAlone/ResourceLimits.cpp)
 bf2mc_add_game(bf2mc)
 target_include_directories(bf2mc PRIVATE ${APP} ${SDK_THIRDPARTY}/glslang ${SDK_THIRDPARTY}/vulkan-headers/include)
-target_compile_definitions(bf2mc PRIVATE ENABLE_HLSL)
+target_compile_definitions(bf2mc PRIVATE ENABLE_HLSL VK_NO_PROTOTYPES)  # Vulkan through vk_dispatch.cpp
 target_link_libraries(bf2mc PRIVATE glslang SPIRV ${BF2_VULKAN_LIB})
 target_link_options(bf2mc PRIVATE -fuse-ld=lld -g)
 add_custom_command(TARGET bf2mc POST_BUILD

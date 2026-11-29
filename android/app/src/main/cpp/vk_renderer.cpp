@@ -3661,6 +3661,7 @@ void Renderer::Swap(uint32_t device, uint32_t front_texture) {
   }
   frame_draws_ = frame_skipped_ = frame_passes_ = 0;
   if (frame_ % 600 == 0) SavePipelineCache();
+  if (frame_ == 300) vk::DriverTrialPassed();  // a custom driver got the game going
   ++frame_;
   BeginFrame();
 }

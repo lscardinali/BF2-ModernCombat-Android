@@ -89,6 +89,13 @@ android {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
     }
+    // Native libraries extracted at install: libadrenotools loads its hook libraries from the app's library folder to
+    // run a custom GPU driver (vk_dispatch.cpp)
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
 }
 
 // Debug builds keep the recompiled functions' names in libmain.so, for the stack dumps (src/thread_dump.cpp). Release

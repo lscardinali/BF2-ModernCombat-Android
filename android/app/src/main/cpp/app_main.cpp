@@ -198,12 +198,17 @@ int main(int argc, char** argv) {
   REXLOG_INFO("android: game in {}", game.string());
 
 #ifdef __ANDROID__
-  SDL_Window* window = SDL_CreateWindow("Battlefield 2: Modern Combat", 0, 0, SDL_WINDOW_FULLSCREEN | SDL_WINDOW_VULKAN);
+  // no SDL_WINDOW_VULKAN: the renderer loads Vulkan itself (vk_dispatch.cpp), possibly a custom driver
+  SDL_Window* window = SDL_CreateWindow("Battlefield 2: Modern Combat", 0, 0, SDL_WINDOW_FULLSCREEN);
 #else
   SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
   SDL_Window* window = SDL_CreateWindow("Battlefield 2: Modern Combat", 1280, 720, 0);
 #endif
   vk::Get().force_vulkan_11 = fs::exists(user / "force_vulkan_11", ec);
+  vk::Get().user_dir = user.string();
+#ifdef __ANDROID__
+  if (const char* in = SDL_GetAndroidInternalStoragePath()) vk::Get().internal_dir = in;
+#endif
   if (!window || !vk::Get().Init(window)) {
     Fail(std::string("Vulkan failed to start: ") + SDL_GetError());
     return 1;

@@ -19,7 +19,8 @@ This project's own code, scripts and patches are under the MIT License (`LICENSE
 | [bf2-modern-combat-pc](https://github.com/batatinhafcbatatinha-pixel/bf2-modern-combat-pc) by batatinhafcbatatinha-pixel | the PC port this one is built from: the game's hooks, the Xenos shader translator, textures, audio and XMA, and the function manifest the recompiler uses | MIT |
 | [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) by Tom Clay and contributors | the static recompiler and the runtime: kernel, memory, threads, file system, input | BSD-3-Clause |
 | [Xenia](https://github.com/xenia-project/xenia) by Ben Vanik and contributors | the SDK is derived from it | BSD-3-Clause |
-| [SDL 3](https://github.com/libsdl-org/SDL) | window, Vulkan surface, pads, touch, audio, the Android activity | zlib |
+| [SDL 3](https://github.com/libsdl-org/SDL) | window, pads, touch, audio, the Android activity | zlib |
+| [libadrenotools](https://github.com/bylaws/libadrenotools) by Billy Laws, with [liblinkernsbypass](https://github.com/bylaws/liblinkernsbypass) | runs a custom GPU driver (Turnip) chosen in `user/driver` | BSD-2-Clause |
 | [glslang](https://github.com/KhronosGroup/glslang) | HLSL to SPIR-V on the phone | BSD-3-Clause and others, see its LICENSE.txt |
 | [FFmpeg](https://ffmpeg.org) (Xenia's fork) | XMA audio and the movies, through `libavcodec` and `libavutil` | LGPL-2.1-or-later |
 | [libmspack](https://www.cabextract.org.uk/libmspack/) | LZX decompression in the SDK | LGPL-2.1 |

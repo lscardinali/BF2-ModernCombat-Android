@@ -28,6 +28,7 @@
 #include <string>
 #include <deque>
 #include <functional>
+#include <regex>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -194,6 +195,8 @@ uint32_t PixelInputs(const std::string& hlsl) {
 }
 
 // Xenos multiplies with 0 * x = 0 even for inf and NaN: four compares and selects per multiply, the bulk of many shaders.
+std::string TexturesInSet1(std::string hlsl);
+
 std::string PlainMultiply(std::string hlsl) {
   const std::pair<const char*, const char*> kFrom[] = {
       {"float xmul(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }", "float xmul(float a, float b) { return a * b; }"},
@@ -918,6 +921,7 @@ class Renderer {
   void Replay(RecBatch& b);
   VkPipeline rec_pipeline_ = VK_NULL_HANDLE;  // recording thread's bound pipeline and set
   VkDescriptorSet rec_set_ = VK_NULL_HANDLE;
+  bool rec_tex_bound_ = false;
   // The recording thread's last dynamic state and descriptor offsets: a tile-based GPU replays each draw's state for every
   // bin, so only what changed is recorded. Reset with the command buffer (RecBatch::first) and after recorded functions.
   struct RecDynamic {
@@ -932,6 +936,9 @@ class Renderer {
     VkDeviceSize index_offset = ~VkDeviceSize(0);
   } rec_dyn_;
   bool no_state_skip_ = false;  // user/no_state_skip: every draw records all of its state
+  // recording thread, per frame (read approximately by the game thread's log): draws, pipeline binds, descriptor binds,
+  // new descriptor sets
+  std::atomic<uint32_t> rec_draws_{0}, rec_pipe_binds_{0}, rec_set_binds_{0}, rec_new_sets_{0};
   bool set_valid_ = false;  // game thread: the last draw's SetKeys are in a set (last_vs_, last_ps_)
   VkPipeline present_pipeline_ = VK_NULL_HANDLE;
   bool low_quality_ = false;  // no anisotropy, nearest mips, the game's multiply without its 0 * x rule
@@ -1027,13 +1034,24 @@ class Renderer {
   bool state_valid_ = false;
   uint32_t state_offset_ = 0;
 
-  VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE, util_set_layout_ = VK_NULL_HANDLE;
+  // Game shaders use two sets: set 0 the constant buffers and vertex memory (one set for good, rebound with new dynamic
+  // offsets at nearly every draw), set 1 the textures and samplers (rebound only when they change). One set for both made
+  // every draw rebind all of its textures, which Adreno pays again for each bin. user/one_set: back to one set.
+  VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE, tex_layout_ = VK_NULL_HANDLE, util_set_layout_ = VK_NULL_HANDLE;
+  VkDescriptorPool const_pool_ = VK_NULL_HANDLE;
+  VkDescriptorSet const_set_ = VK_NULL_HANDLE;
+  bool split_sets_ = true;
   VkPipelineLayout layout_ = VK_NULL_HANDLE, util_layout_ = VK_NULL_HANDLE;
   std::vector<VkDescriptorPool> pools_[vk::kFramesInFlight];
   uint32_t pool_index_[vk::kFramesInFlight] = {};
   VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
   std::unordered_map<uint64_t, VkPipeline> pipelines_;
   VkShaderModule util_vs_ = VK_NULL_HANDLE, util_copy_ = VK_NULL_HANDLE, util_present_ = VK_NULL_HANDLE;
+  // GPU cost experiments: user/null_ps draws everything with a constant-colour pixel shader; user/null_vs also with a
+  // vertex shader whose triangles are all clipped. With gpu_times, the remaining pass time is vertex + fixed costs, then
+  // the per-draw overhead alone.
+  bool null_ps_ = false, null_vs_ = false;
+  VkShaderModule null_ps_module_ = VK_NULL_HANDLE, null_vs_module_ = VK_NULL_HANDLE;
   VkSampler linear_clamp_ = VK_NULL_HANDLE, nearest_clamp_ = VK_NULL_HANDLE;
 
   VkImage black_image_[3] = {};
@@ -1104,6 +1122,11 @@ bool Renderer::Init() {
   plain_mul_ = low_quality_ || std::filesystem::exists(g_user_dir / "plain_mul");
   no_late_sync_ = std::filesystem::exists(g_user_dir / "no_late_sync");
   record_thread_ = !std::filesystem::exists(g_user_dir / "no_record_thread");
+  split_sets_ = !std::filesystem::exists(g_user_dir / "one_set");
+  null_vs_ = std::filesystem::exists(g_user_dir / "null_vs");
+  null_ps_ = null_vs_ || std::filesystem::exists(g_user_dir / "null_ps");
+  if (null_ps_) REXLOG_INFO("bf2native: GPU experiment: constant pixel shader (user/null_ps)");
+  if (null_vs_) REXLOG_INFO("bf2native: GPU experiment: clipped vertex shader (user/null_vs)");
   no_state_skip_ = std::filesystem::exists(g_user_dir / "no_state_skip");
   flow_spec_ = !std::filesystem::exists(g_user_dir / "no_flow_spec");
   if (!flow_spec_) REXLOG_INFO("bf2native: no straight-line pixel shader variants (user/no_flow_spec)");
@@ -1302,14 +1325,18 @@ void Renderer::Replay(RecBatch& b) {
       }
       case RecOp::kDraw: {
         const RecDraw& r = *reinterpret_cast<const RecDraw*>(p);
+        rec_draws_.fetch_add(1, std::memory_order_relaxed);
         if (r.pipeline != rec_pipeline_) {
           vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.pipeline);
           rec_pipeline_ = r.pipeline;
+          rec_pipe_binds_.fetch_add(1, std::memory_order_relaxed);
         }
         if (r.new_set || !rec_set_) {
+          rec_new_sets_.fetch_add(1, std::memory_order_relaxed);
           const SetKey* keys = reinterpret_cast<const SetKey*>(p + sizeof(RecDraw));
-          VkDescriptorSet set = AllocSet(set_layout_, b.slot);
+          VkDescriptorSet set = AllocSet(tex_layout_, b.slot);
           rec_set_ = set;
+          rec_tex_bound_ = false;
           std::array<VkDescriptorBufferInfo, 5> buffers{};
           buffers[0] = {uniform_, 0, 4096};
           buffers[1] = {uniform_, 0, sizeof(XState)};
@@ -1321,7 +1348,7 @@ void Renderer::Replay(RecBatch& b) {
           writes.clear();
           images.clear();
           images.reserve(128);
-          for (uint32_t i = 0; i < 5; ++i) {
+          for (uint32_t i = 0; i < (split_sets_ ? 0u : 5u); ++i) {
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             w.dstSet = set;
             w.dstBinding = i < 4 ? i : vk::kBindSsbo;
@@ -1360,8 +1387,21 @@ void Renderer::Replay(RecBatch& b) {
         }
         RecDynamic& d = rec_dyn_;
         const bool all = !d.valid || no_state_skip_;
-        if (all || d.set != rec_set_ || std::memcmp(d.dyn, r.dyn, sizeof(d.dyn)) != 0) {
+        if (split_sets_) {
+          // set 0: the constants' offsets; set 1: the textures, only when they changed
+          if (all || std::memcmp(d.dyn, r.dyn, sizeof(d.dyn)) != 0) {
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &const_set_, 4, r.dyn);
+            std::memcpy(d.dyn, r.dyn, sizeof(d.dyn));
+          }
+          if (all || !rec_tex_bound_ || d.set != rec_set_) {
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &rec_set_, 0, nullptr);
+            rec_set_binds_.fetch_add(1, std::memory_order_relaxed);
+            d.set = rec_set_;
+            rec_tex_bound_ = true;
+          }
+        } else if (all || d.set != rec_set_ || std::memcmp(d.dyn, r.dyn, sizeof(d.dyn)) != 0) {
           vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &rec_set_, 4, r.dyn);
+          rec_set_binds_.fetch_add(1, std::memory_order_relaxed);
           d.set = rec_set_;
           std::memcpy(d.dyn, r.dyn, sizeof(d.dyn));
         }
@@ -1599,18 +1639,58 @@ bool Renderer::CreateLayouts() {
   add(vk::kBindPsUbo, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_SHADER_STAGE_FRAGMENT_BIT);
   add(vk::kBindPsUbo + 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_SHADER_STAGE_FRAGMENT_BIT);
   add(vk::kBindSsbo, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_VERTEX_BIT);
+  const size_t const_bindings = b.size();
   for (uint32_t i = 1; i <= 32; ++i) add(vk::kBindVsTex + i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_SHADER_STAGE_VERTEX_BIT);
   for (uint32_t i = 1; i <= 32; ++i) add(vk::kBindPsTex + i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT);
   for (uint32_t i = 0; i < 16; ++i) add(vk::kBindVsSmp + i, VK_DESCRIPTOR_TYPE_SAMPLER, VK_SHADER_STAGE_VERTEX_BIT);
   for (uint32_t i = 0; i < 16; ++i) add(vk::kBindPsSmp + i, VK_DESCRIPTOR_TYPE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
   VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  sl.bindingCount = uint32_t(b.size());
-  sl.pBindings = b.data();
-  VK_CHECK(vkCreateDescriptorSetLayout(c.device, &sl, nullptr, &set_layout_));
   VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-  pl.setLayoutCount = 1;
-  pl.pSetLayouts = &set_layout_;
-  VK_CHECK(vkCreatePipelineLayout(c.device, &pl, nullptr, &layout_));
+  if (split_sets_) {
+    sl.bindingCount = uint32_t(const_bindings);
+    sl.pBindings = b.data();
+    VK_CHECK(vkCreateDescriptorSetLayout(c.device, &sl, nullptr, &set_layout_));
+    sl.bindingCount = uint32_t(b.size() - const_bindings);
+    sl.pBindings = b.data() + const_bindings;
+    VK_CHECK(vkCreateDescriptorSetLayout(c.device, &sl, nullptr, &tex_layout_));
+    const VkDescriptorSetLayout sets[2] = {set_layout_, tex_layout_};
+    pl.setLayoutCount = 2;
+    pl.pSetLayouts = sets;
+    VK_CHECK(vkCreatePipelineLayout(c.device, &pl, nullptr, &layout_));
+    pl.setLayoutCount = 1;
+    // set 0 for good: the uniform ring (dynamic offsets per draw) and the vertex memory never change
+    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+    VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpi.maxSets = 1;
+    dpi.poolSizeCount = 2;
+    dpi.pPoolSizes = sizes;
+    VK_CHECK(vkCreateDescriptorPool(c.device, &dpi, nullptr, &const_pool_));
+    VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    dai.descriptorPool = const_pool_;
+    dai.descriptorSetCount = 1;
+    dai.pSetLayouts = &set_layout_;
+    VK_CHECK(vkAllocateDescriptorSets(c.device, &dai, &const_set_));
+    VkDescriptorBufferInfo buffers[5] = {{uniform_, 0, 4096}, {uniform_, 0, sizeof(XState)}, {uniform_, 0, 4096},
+                                         {uniform_, 0, sizeof(XState)}, {vertex_, 0, vertex_size_}};
+    VkWriteDescriptorSet writes[5];
+    for (uint32_t i = 0; i < 5; ++i) {
+      writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+      writes[i].dstSet = const_set_;
+      writes[i].dstBinding = i < 4 ? i : vk::kBindSsbo;
+      writes[i].descriptorCount = 1;
+      writes[i].descriptorType = i < 4 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      writes[i].pBufferInfo = &buffers[i];
+    }
+    vkUpdateDescriptorSets(c.device, 5, writes, 0, nullptr);
+  } else {
+    sl.bindingCount = uint32_t(b.size());
+    sl.pBindings = b.data();
+    VK_CHECK(vkCreateDescriptorSetLayout(c.device, &sl, nullptr, &set_layout_));
+    tex_layout_ = set_layout_;
+    pl.setLayoutCount = 1;
+    pl.pSetLayouts = &set_layout_;
+    VK_CHECK(vkCreatePipelineLayout(c.device, &pl, nullptr, &layout_));
+  }
 
   b.clear();
   // t0 and s0 of a pixel shader, where CompileHlsl shifts them
@@ -1779,8 +1859,16 @@ VkShaderModule Renderer::VsModule(VsEntry* e, VsVariant v, uint32_t varyings) {
   hlsl += "(id);\n  XVSLink l;\n  l.pos = f.pos;\n  for (int i = 0; i < " + n + "; ++i) l.o[i] = f.o[i];\n  l.pts = f.pts;\n  return l;\n}\n";
   if (scalarize_) hlsl = ScalarizeRegisters(std::move(hlsl));
   if (fast_tex_) hlsl = FastTexPost(std::move(hlsl));
+  if (split_sets_) hlsl = TexturesInSet1(std::move(hlsl));
   m = Module(hlsl, vk::Stage::Vertex, "main", "vertex");
   return m;
+}
+
+// Textures (t1..) and samplers of a translated shader go to descriptor set 1 (see set_layout_); t0, a vertex shader's
+// vertex memory, stays in set 0 with the constant buffers.
+std::string TexturesInSet1(std::string hlsl) {
+  static const std::regex re(R"(register\((t[1-9][0-9]*|s[0-9]+)\))");
+  return std::regex_replace(hlsl, re, "register($1, space1)");
 }
 
 // The pixel shader with this draw's texture decode written in (FindDecodeCalls). A new combination compiles once; its
@@ -1849,6 +1937,7 @@ bool Renderer::BuildPixelShader(PsEntry& e, const std::vector<uint32_t>& ucode, 
   if (scalarize_) hlsl = ScalarizeRegisters(std::move(hlsl));
   if (fast_tex_) hlsl = FastTexPost(std::move(hlsl));
   if (exp_lod0_ || exp_notexpost_) hlsl = ShaderExperiments(std::move(hlsl), exp_lod0_, exp_notexpost_);
+  if (split_sets_) hlsl = TexturesInSet1(std::move(hlsl));
   if (spec_tex_) {
     FindDecodeCalls(hlsl, e.decode_calls);
     if (!e.decode_calls.empty()) e.spec_hlsl = hlsl;
@@ -3004,6 +3093,17 @@ void Renderer::Draw(uint32_t device, uint32_t prim, std::vector<uint32_t>& vids,
   std::memset(&key, 0, sizeof(key));
   key.vs = vs_module;
   key.ps = ps ? (ps->decode_calls.empty() ? ps->module : SpecializedPs(ps, st.xf)) : VK_NULL_HANDLE;
+  if (null_ps_ && key.ps) {
+    if (!null_ps_module_)
+      null_ps_module_ = Module("float4 main() : SV_Target0 { return float4(0.5, 0.5, 0.5, 1.0); }\n", vk::Stage::Fragment, "main", "null ps");
+    key.ps = null_ps_module_;
+  }
+  if (null_vs_) {
+    if (!null_vs_module_)
+      null_vs_module_ = Module("float4 main(uint id : SV_VertexID) : SV_Position { return float4(2.0, 2.0, 2.0, 1.0); }\n",
+                               vk::Stage::Vertex, "main", "null vs");
+    key.vs = null_vs_module_;
+  }
   uint32_t ps_writes = ps ? ps->info.color_written : 0;
   uint32_t color_mask = Reg(device, 0x2104);
   key.a2c = (colorcontrol >> 4) & 1;
@@ -3543,6 +3643,13 @@ void Renderer::Swap(uint32_t device, uint32_t front_texture) {
                 stat_rewrites_, stat_late_, (stat_hashed_ / frames_done) >> 20, (stat_skipped_ / frames_done) >> 20);
     stat_rewrites_ = stat_late_ = 0;
     stat_hashed_ = stat_skipped_ = 0;
+    {
+      const uint32_t n = rec_draws_.exchange(0);
+      const uint32_t frames = std::max<uint32_t>(frames_done, 1);
+      REXLOG_INFO("bf2native: per frame: {} draws recorded, {} pipeline binds, {} descriptor binds, {} new descriptor sets, {} pipelines",
+                  n / frames, rec_pipe_binds_.exchange(0) / frames, rec_set_binds_.exchange(0) / frames, rec_new_sets_.exchange(0) / frames,
+                  pipelines_.size());
+    }
     if (stat_flow_variants_) REXLOG_INFO("bf2native: {} straight-line pixel shader variants so far", stat_flow_variants_);
     if (depth_discard_ || depth_mispredicts_)
       REXLOG_INFO("bf2native: depth stores skipped {} a frame, {} wrong guesses so far", stat_depth_discards_ / frames_done,

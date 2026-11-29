@@ -20,7 +20,7 @@ index ab799dc..a2b477b 100644
    uint32_t v;
    std::memcpy(&v, Host(base, a), 4);
 diff --git a/project/src/native_audio/audio_system.cpp b/project/src/native_audio/audio_system.cpp
-index b02ef21..e1ea893 100644
+index b02ef21..ed02610 100644
 --- a/project/src/native_audio/audio_system.cpp
 +++ b/project/src/native_audio/audio_system.cpp
 @@ -27,8 +27,14 @@ namespace {
@@ -79,8 +79,31 @@ index b02ef21..e1ea893 100644
            this);
      }
    }
-@@ -170,6 +189,13 @@ void NativeAudioSystem::SubmitFrame(uint32_t index, uint32_t samples) {
-       out[i * 2 + 1] = std::clamp((ch(1, i) + mid + ch(5, i) * kSide) * kScale, -1.0f, 1.0f);
+@@ -161,15 +180,30 @@ void NativeAudioSystem::SubmitFrame(uint32_t index, uint32_t samples) {
+     for (uint32_t i = 0; i < kFrameSamples; i++)
+       for (uint32_t c = 0; c < 6; c++) out[i * 6 + c] = std::clamp(ch(c, i), -1.0f, 1.0f);
+   } else {
+-    // Stereo fold: center and surrounds at -3 dB, normalized so a full-scale front+center mix
+-    // doesn't clip; LFE is dropped (as on a stereo TV output).
+-    constexpr float kSide = 0.70710678f, kScale = 0.58578644f;
++    // Stereo fold: center, LFE and surrounds at -3 dB. Guns and explosions carry much of their weight in
++    // the center and LFE: dropping LFE and scaling the whole mix down to rule out clipping left them thin
++    // and quiet. A soft limiter instead keeps the level and only bends what goes past 3/4 of full scale.
++    constexpr float kSide = 0.70710678f;
++    auto limit = [](float x) {
++      constexpr float kKnee = 0.75f;
++      const float a = std::fabs(x);
++      if (a <= kKnee) return x;
++      const float over = (a - kKnee) / (1.0f - kKnee);
++      return std::copysign(kKnee + (1.0f - kKnee) * over / (1.0f + over), x);  // approaches 1, never past it
++    };
+     for (uint32_t i = 0; i < kFrameSamples; i++) {
+-      float mid = ch(2, i) * kSide;
+-      out[i * 2] = std::clamp((ch(0, i) + mid + ch(4, i) * kSide) * kScale, -1.0f, 1.0f);
+-      out[i * 2 + 1] = std::clamp((ch(1, i) + mid + ch(5, i) * kSide) * kScale, -1.0f, 1.0f);
++      float mid = (ch(2, i) + ch(3, i)) * kSide;
++      out[i * 2] = limit(ch(0, i) + mid + ch(4, i) * kSide);
++      out[i * 2 + 1] = limit(ch(1, i) + mid + ch(5, i) * kSide);
      }
    }
 +  // BF2_PCM_DUMP=<file>: what is sent to the device, 16-bit stereo at 48 kHz.
@@ -93,7 +116,7 @@ index b02ef21..e1ea893 100644
    // PC settings volume (0 while the settings menu holds the game).
    SDL_SetAudioStreamGain(stream, pcs::Volume());
    if (!g_output_stalled.load(std::memory_order_relaxed))
-@@ -182,6 +208,8 @@ void NativeAudioSystem::SubmitFrame(uint32_t index, uint32_t samples) {
+@@ -182,6 +216,8 @@ void NativeAudioSystem::SubmitFrame(uint32_t index, uint32_t samples) {
    }
  }
  
@@ -102,7 +125,7 @@ index b02ef21..e1ea893 100644
  void NativeAudioSystem::WorkerMain() {
    auto* thread = rex::system::XThread::GetCurrentThread();
    // BF2_AUDIO_LOG=1: per-second render driver and XMA counters.
-@@ -189,6 +217,7 @@ void NativeAudioSystem::WorkerMain() {
+@@ -189,6 +225,7 @@ void NativeAudioSystem::WorkerMain() {
    bool log = log_env && *log_env && *log_env != '0';
    auto log_start = std::chrono::steady_clock::now();
    uint32_t callbacks = 0;
@@ -110,7 +133,7 @@ index b02ef21..e1ea893 100644
    // An output device that stops consuming (a TV or receiver switched off) keeps the stream full,
    // and the guest would wait on its mixer callbacks forever: after 200 ms without progress the
    // worker paces by the clock, as without a device, and drops the output until it plays again.
-@@ -203,14 +232,21 @@ void NativeAudioSystem::WorkerMain() {
+@@ -203,14 +240,21 @@ void NativeAudioSystem::WorkerMain() {
    while (running_) {
      if (log && std::chrono::steady_clock::now() - log_start >= std::chrono::seconds(1)) {
        auto x = XmaEngine::Get().TakeStats();
@@ -136,7 +159,7 @@ index b02ef21..e1ea893 100644
      bool stalled = false;
      {
        std::lock_guard guard(lock_);
-@@ -250,8 +286,14 @@ void NativeAudioSystem::WorkerMain() {
+@@ -250,8 +294,14 @@ void NativeAudioSystem::WorkerMain() {
      }
      for (uint32_t i = 0; i < count && running_; i++) {
        uint64_t args[] = {due[i][1]};
@@ -151,7 +174,7 @@ index b02ef21..e1ea893 100644
      }
      if (!device_ || stalled) {
        // One 256-sample frame per 5.333 ms, on a fixed schedule (a plain sleep after the
-@@ -261,6 +303,13 @@ void NativeAudioSystem::WorkerMain() {
+@@ -261,6 +311,13 @@ void NativeAudioSystem::WorkerMain() {
        clock_next += std::chrono::nanoseconds(5333333);
        std::this_thread::sleep_until(clock_next);
      }
@@ -332,6 +355,62 @@ index 9cd109c..4e848e4 100644
  
  // gpu_hooks.cpp
  void NativeGpuInstallMmio();
+diff --git a/project/src/native_gpu/renderer.cpp b/project/src/native_gpu/renderer.cpp
+index 5bc05a0..daef003 100644
+--- a/project/src/native_gpu/renderer.cpp
++++ b/project/src/native_gpu/renderer.cpp
+@@ -489,7 +489,7 @@ class Renderer {
+  private:
+   bool CreateUtility();
+   ComPtr<ID3DBlob> Compile(const std::string& source, const char* entry, const char* target);
+-  VsEntry* GetVertexShader(uint32_t object);
++  VsEntry* GetVertexShader(uint32_t device, uint32_t object);
+   PsEntry* GetPixelShader(uint32_t object, uint32_t param_gen_reg, bool depth20e4);
+   bool ReadUcode(uint32_t object, bool pixel, std::vector<uint32_t>& out);
+ 
+@@ -941,7 +941,7 @@ void Renderer::ReleasePacket(DrawPacket* p) { spare_.push_back(p); }
+ bool Renderer::RecordDraw(DrawPacket& p) {
+   const uint32_t device = p.device;
+   ++draw_serial_;
+-  p.vs = GetVertexShader(LoadV(device + dev::kVertexShader));
++  p.vs = GetVertexShader(device, LoadV(device + dev::kVertexShader));
+   if (!p.vs) return false;
+   uint32_t program_cntl = Reg(device, 0x2180);
+   uint32_t param_gen = (program_cntl >> 18) & 1 ? (Reg(device, 0x2181) >> 8) & 0xFF : ~0u;
+@@ -1293,7 +1293,7 @@ Renderer::ShaderLookup* Renderer::LookupShader(uint64_t key, uint32_t object, bo
+   return &l;
+ }
+ 
+-VsEntry* Renderer::GetVertexShader(uint32_t object) {
++VsEntry* Renderer::GetVertexShader(uint32_t device, uint32_t object) {
+   if (tl_worker.active) return static_cast<VsEntry*>(const_cast<void*>(tl_worker.vs));
+   const auto& imm = LoadedImmediateVertexShader();
+   if (object && imm.shader == object) {
+@@ -1306,8 +1306,14 @@ VsEntry* Renderer::GetVertexShader(uint32_t object) {
+       return r;
+     }
+   }
++  // The flush patches the vfetch instructions in memory for the current vertex declaration, so one
++  // shader object holds different microcode per declaration. Look it up per (shader, declaration):
++  // a re-patch is a write the watch can miss (on Linux it watches one view of a page only), and
++  // between two declarations it would be one anyway.
++  uint32_t decl = LoadV(device + dev::kVertexDeclaration);
++  uint64_t key = uint64_t(object) | (uint64_t(decl ? decl ^ (LoadV(decl + 32) << 20) : 0) << 32);
+   void* hit;
+-  ShaderLookup* look = LookupShader(object, object, false, hit);
++  ShaderLookup* look = LookupShader(key, object, false, hit);
+   if (hit) return static_cast<VsEntry*>(hit);
+   VsEntry* r = GetVertexShaderSlow(object);
+   if (look) {
+@@ -2196,7 +2202,7 @@ void Renderer::Draw(uint32_t device, uint32_t prim, std::vector<uint32_t>& vids,
+   uint32_t mode = Reg(device, 0x2205);
+   if (kind == Kind::kTris && (mode & 3) == 3) return;  // both faces culled
+ 
+-  VsEntry* vs = GetVertexShader(LoadV(device + dev::kVertexShader));
++  VsEntry* vs = GetVertexShader(device, LoadV(device + dev::kVertexShader));
+   if (!vs) return skip("vertex shader");
+   uint32_t program_cntl = Reg(device, 0x2180);
+   uint32_t param_gen = (program_cntl >> 18) & 1 ? (Reg(device, 0x2181) >> 8) & 0xFF : ~0u;
 diff --git a/project/src/native_gpu/texture_copy.h b/project/src/native_gpu/texture_copy.h
 index 47f8765..6eed6a0 100644
 --- a/project/src/native_gpu/texture_copy.h

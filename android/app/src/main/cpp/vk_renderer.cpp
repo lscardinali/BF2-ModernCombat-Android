@@ -27,6 +27,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <rex/logging.h>
@@ -392,6 +393,9 @@ struct HostRT {
   // a whole-target clear becomes the load op of the next pass
   bool clear_color = false, clear_depth = false, clear_stencil = false;
   VkClearValue clear{};
+  // depth: the pass that last wrote it back to memory (or skipped that, see Renderer::DepthStore)
+  uint32_t stored_frame = UINT32_MAX, stored_pass = 0;
+  bool stored_discarded = false;
 };
 
 struct Resolved {
@@ -503,8 +507,10 @@ struct PipelineKey {
 
 struct VertexRange {
   uint64_t hash = 0;
-  uint32_t seen_frame = 0, ring_offset = 0, changed_frame = 0, captures = 0;
+  uint32_t seen_frame = 0, ring_offset = 0, changed_frame = 0, captures = 0, checked_draw = 0;
   uint32_t arena_offset = UINT32_MAX;
+  uint32_t watch_stamp = 0;
+  bool watched = false;  // write-protected since its last hash: not rehashed while no write is seen
 };
 
 VkFormat VkFormatOf(DXGI_FORMAT f) {
@@ -750,12 +756,17 @@ class Renderer {
   bool CreateUtility();
   VkShaderModule Module(const std::string& hlsl, vk::Stage stage, const char* entry, const char* name);
 
-  VsEntry* GetVertexShader(uint32_t object);
+  VsEntry* GetVertexShader(uint32_t device, uint32_t object);
   VsEntry* GetVertexShaderSlow(uint32_t object);
   PsEntry* GetPixelShader(uint32_t object, uint32_t param_gen_reg);
   PsEntry* GetPixelShaderSlow(uint32_t object, uint32_t param_gen_reg);
-  // shader object -> entry, for this frame: spares hashing the microcode on every draw
-  std::unordered_map<uint32_t, VsEntry*> vs_memo_;
+  // (shader object, vertex declaration) -> entry, for this frame: spares hashing the microcode on every draw
+  std::unordered_map<uint64_t, VsEntry*> vs_memo_;
+  struct {
+    uint32_t generation = 0;
+    uint64_t key = 0;
+    VsEntry* entry = nullptr;
+  } imm_memo_;  // the immediate vertex shader's lookup, per load
   std::unordered_map<uint64_t, PsEntry*> ps_memo_;
   // fetch constant + binding -> views and sampler, until the next resolve or frame
   struct BindingKey {
@@ -779,6 +790,8 @@ class Renderer {
   void EndPass();
   void BeginPass(const Targets& t);
   void FlushClears(HostRT* rt);
+  bool SamePass(const Targets& t) const;
+  void ClearInPass(const Targets& t, uint32_t flags, const VkClearValue& c, const VkClearValue& dsv, VkRect2D area);
 
   uint32_t UploadVertices(uint32_t address, uint32_t bytes, bool force);
   uint32_t UniformAlloc(const void* data, uint32_t size, uint32_t reserve);
@@ -825,6 +838,22 @@ class Renderer {
   bool present_pending_[vk::kFramesInFlight] = {};
   VkPipeline present_pipeline_ = VK_NULL_HANDLE;
   bool low_quality_ = false;  // no anisotropy, nearest mips, the game's multiply without its 0 * x rule
+  // Vertex ranges: fences complete at once here, so the game refills buffers within a frame.
+  // Tile-based GPUs: a pass's depth/stencil is written back to memory only when something reads it later (a pass that
+  // loads it, a resolve). Predicted from the previous frame, per pass index; a wrong guess keeps that pass storing.
+  bool depth_discard_ = false;  // user/depth_discard (this game reads back nearly every depth it writes: little to gain)
+  bool full_barrier_ = false;   // user/full_barrier: the old all-commands barrier after each pass
+  std::vector<HostRT*> pass_depth_rt_[2];
+  std::vector<uint8_t> pass_depth_needed_[2];  // [0] this frame, [1] the previous one
+  std::unordered_set<uint64_t> depth_keep_;    // (target, pass index) that guessed wrong once
+  uint32_t depth_mispredicts_ = 0, stat_depth_discards_ = 0;
+  VkAttachmentStoreOp DepthStore(HostRT* rt);
+  void DepthUsed(HostRT* rt);
+  bool no_late_sync_ = false;      // user/no_late_sync: no end-of-frame refresh of ranges written after their draw
+  bool vertex_every_draw_ = false; // user/vertex_every_draw: every range is rehashed at every draw
+  uint32_t draw_serial_ = 0;
+  uint32_t stat_rewrites_ = 0, stat_late_ = 0;
+  uint64_t stat_hashed_ = 0, stat_skipped_ = 0;  // vertex bytes hashed / spared by the watch (logged)  // ranges found rewritten between draws / after their draw (logged)
   bool plain_mul_ = false;    // the game's multiply without its 0 * x rule (low_quality_, or user/plain_mul)
   bool cheap_filter_ = false; // no anisotropy, nearest mips (low_quality_, or user/no_aniso)
   bool scalarize_ = true;     // registers as plain variables (ScalarizeRegisters); user/no_scalarize turns it off
@@ -979,6 +1008,14 @@ bool Renderer::Init() {
   max_texture_ = low_memory ? 256 : 1024;
   low_quality_ = low_memory;
   plain_mul_ = low_quality_ || std::filesystem::exists(g_user_dir / "plain_mul");
+  no_late_sync_ = std::filesystem::exists(g_user_dir / "no_late_sync");
+  depth_discard_ = std::filesystem::exists(g_user_dir / "depth_discard");
+  full_barrier_ = std::filesystem::exists(g_user_dir / "full_barrier");
+  REXLOG_INFO("bf2native: depth discard {}, {} barrier after passes", depth_discard_ ? "on (user/depth_discard)" : "off",
+              full_barrier_ ? "full (user/full_barrier)" : "fragment");
+  vertex_every_draw_ = std::filesystem::exists(g_user_dir / "vertex_every_draw");
+  if (no_late_sync_) REXLOG_INFO("bf2native: no late vertex sync (user/no_late_sync)");
+  if (vertex_every_draw_) REXLOG_INFO("bf2native: vertex ranges rehashed at every draw (user/vertex_every_draw)");
   cheap_filter_ = low_quality_ || std::filesystem::exists(g_user_dir / "no_aniso");
   scalarize_ = !std::filesystem::exists(g_user_dir / "no_scalarize");
   exp_lod0_ = std::filesystem::exists(g_user_dir / "exp_lod0");
@@ -1029,7 +1066,10 @@ bool Renderer::Init() {
   if (std::ifstream f(g_user_dir / "capture"); f) f >> capture_frame_;
   if (capture_frame_) REXLOG_INFO("bf2native: capturing frame {}", capture_frame_);
   dump_hlsl_ = capture_frame_ != 0;
-  if (watch_.Start()) REXLOG_INFO("bf2native: write watch on");
+  // user/no_watch: no write watch, so every texture and vertex range is checked by hashing guest memory each frame.
+  // Slower, but it can't miss a write the watch doesn't see (on Linux and Android it watches one view of a page only).
+  if (std::filesystem::exists(g_user_dir / "no_watch")) REXLOG_INFO("bf2native: write watch off (user/no_watch)");
+  else if (watch_.Start()) REXLOG_INFO("bf2native: write watch on");
   present_pipeline_ = UtilPipeline(util_present_, c.swap_format);
   gpu_times_ = std::filesystem::exists(g_user_dir / "gpu_times", ec);
   skip_ps_mode_ = gpu_times_ && std::filesystem::exists(g_user_dir / "skip_ps", ec);
@@ -1363,15 +1403,26 @@ bool Renderer::ReadUcode(uint32_t object, bool pixel, std::vector<uint32_t>& out
   return true;
 }
 
-VsEntry* Renderer::GetVertexShader(uint32_t object) {
+VsEntry* Renderer::GetVertexShader(uint32_t device, uint32_t object) {
   // The flush may substitute a patched copy per declaration: that one is looked up every time.
   const bool immediate = LoadedImmediateVertexShader().shader == object;
+  // Otherwise it patches the vfetch instructions in memory for the current vertex declaration, so
+  // one shader object holds different microcode per declaration, even within a frame.
+  uint32_t decl = LoadV(device + dev::kVertexDeclaration);
+  uint64_t key = uint64_t(object) | (uint64_t(decl ? decl ^ (LoadV(decl + 32) << 20) : 0) << 32);
   if (!immediate) {
-    auto memo = vs_memo_.find(object);
+    auto memo = vs_memo_.find(key);
     if (memo != vs_memo_.end()) return memo->second;
+  } else {
+    // the copy only changes when the flush loads it again (generation) or the declaration changes
+    const uint32_t gen = LoadedImmediateVertexShader().generation;
+    if (imm_memo_.entry && imm_memo_.generation == gen && imm_memo_.key == key) return imm_memo_.entry;
+    VsEntry* r = GetVertexShaderSlow(object);
+    imm_memo_ = {gen, key, r};
+    return r;
   }
   VsEntry* r = GetVertexShaderSlow(object);
-  if (!immediate && r) vs_memo_[object] = r;
+  if (r) vs_memo_[key] = r;
   return r;
 }
 
@@ -1587,7 +1638,24 @@ bool Renderer::CurrentTargets(uint32_t device, Targets& t) {
 void Renderer::EndPass() {
   if (!pass_open_) return;
   vkCmdEndRendering(Cmd());
-  AllBarrier(Cmd());
+  if (full_barrier_) {
+    AllBarrier(Cmd());
+  } else {
+    // What a pass produces is read by fragment shaders, resolves (draws) and transfers. Leaving the vertex stages out
+    // lets the GPU bin the next pass's geometry while this one is still being shaded (tile-based GPUs).
+    VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                      VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+    vkCmdPipelineBarrier(Cmd(),
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 1, &b, 0, nullptr, 0, nullptr);
+  }
   if (timing_this_frame_) {
     auto& passes = gpu_passes_[Get().frame_index];
     if (passes.size() < kMaxTimedPasses) {
@@ -1627,7 +1695,8 @@ void Renderer::BeginPass(const Targets& t) {
     depth.imageView = views[4];
     depth.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     depth.loadOp = t.depth->clear_depth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-    depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    if (!t.depth->clear_depth || !t.depth->clear_stencil) DepthUsed(t.depth);  // loads what an earlier pass stored
+    depth.storeOp = DepthStore(t.depth);
     depth.clearValue = t.depth->clear;
     stencil = depth;
     stencil.loadOp = t.depth->clear_stencil ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -1651,6 +1720,43 @@ void Renderer::BeginPass(const Targets& t) {
   pass_depth_ = t.depth != nullptr;
 }
 
+// The store op of the pass about to begin on rt (its index is frame_passes_). Last frame's pass of the same index on the
+// same target tells whether anything read the depth afterwards.
+VkAttachmentStoreOp Renderer::DepthStore(HostRT* rt) {
+  const uint32_t index = frame_passes_;
+  if (pass_depth_rt_[0].size() <= index) {
+    pass_depth_rt_[0].resize(index + 1, nullptr);
+    pass_depth_needed_[0].resize(index + 1, 0);
+  }
+  pass_depth_rt_[0][index] = rt;
+  pass_depth_needed_[0][index] = 0;
+  const uint64_t keep_key = (uint64_t(reinterpret_cast<uintptr_t>(rt)) << 12) ^ index;
+  const bool discard = depth_discard_ && index < pass_depth_rt_[1].size() && pass_depth_rt_[1][index] == rt &&
+                       !pass_depth_needed_[1][index] && !depth_keep_.count(keep_key);
+  rt->stored_frame = frame_;
+  rt->stored_pass = index;
+  rt->stored_discarded = discard;
+  if (discard) ++stat_depth_discards_;
+  return discard ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+}
+
+// Something reads the depth the last pass on rt left in memory.
+void Renderer::DepthUsed(HostRT* rt) {
+  if (rt->stored_frame == UINT32_MAX) return;
+  const int slot = rt->stored_frame == frame_ ? 0 : rt->stored_frame + 1 == frame_ ? 1 : -1;
+  if (slot >= 0 && rt->stored_pass < pass_depth_needed_[slot].size()) pass_depth_needed_[slot][rt->stored_pass] = 1;
+  if (rt->stored_discarded) {
+    // Guessed wrong: this read sees undefined depth once. That pass stores from now on.
+    rt->stored_discarded = false;
+    depth_keep_.insert((uint64_t(reinterpret_cast<uintptr_t>(rt)) << 12) ^ rt->stored_pass);
+    if (++depth_mispredicts_ <= 10) REXLOG_WARN("bf2native: depth of pass {} was needed after all", rt->stored_pass);
+    if (depth_mispredicts_ >= 20 && depth_discard_) {
+      depth_discard_ = false;
+      REXLOG_WARN("bf2native: depth discard off (too many wrong guesses)");
+    }
+  }
+}
+
 // A target about to be read: its waiting clear has to happen first.
 void Renderer::FlushClears(HostRT* rt) {
   if (!rt || !(rt->clear_color || rt->clear_depth || rt->clear_stencil)) return;
@@ -1669,9 +1775,35 @@ uint32_t Renderer::UploadVertices(uint32_t address, uint32_t bytes, bool force) 
   const uint64_t key = (uint64_t(address) << 32) | bytes;
   VertexRange& r = ranges_[key];
   const bool first_this_frame = r.seen_frame != frame_;
-  if (first_this_frame || force) {
+  // user/vertex_every_draw: checked again at each draw, for a buffer the game refills between two draws of a frame. It
+  // never happens in practice (the logged count of such rewrites stays 0) and costs a hash of each range per draw.
+  const bool recheck = vertex_every_draw_ && r.checked_draw != draw_serial_;
+  bool check = first_this_frame || force || recheck;
+  // A stable range under the write watch needs no hash while none of its pages was written. Now and then it is hashed
+  // anyway: a change the watch missed turns the watch off (WatchMiss) and everything is hashed again.
+  bool clean = false;
+  if (check && !force && !recheck && r.watched) {
+    clean = WatchClean(true, address, bytes, r.watch_stamp);
+    if (!clean) r.watched = false;
+    else if (((key ^ (key >> 29)) + frame_) % 64 != 0) check = false;
+  }
+  if (!check && clean) stat_skipped_ += bytes;
+  if (check) {
+    r.checked_draw = draw_serial_;
+    stat_hashed_ += bytes;
     uint64_t h = XXH3_64bits(src, bytes);
+    if (h != r.hash && clean) WatchMiss("vertex range", address);
+    if (h != r.hash) r.watched = false;
+    if (h == r.hash && !r.watched && watch_.active() && frame_ - r.changed_frame >= kStableFrames) {
+      // protect first, then confirm the contents: a write in between shows up in the hash
+      uint32_t stamp = watch_.Arm(address, bytes);
+      if (XXH3_64bits(src, bytes) == r.hash) {
+        r.watched = true;
+        r.watch_stamp = stamp;
+      }
+    }
     if (h != r.hash) {
+      if (!first_this_frame) ++stat_rewrites_;
       r.hash = h;
       r.changed_frame = frame_;
       r.arena_offset = UINT32_MAX;  // the GPU may still read the old copy: it stays until the arena is reset
@@ -1719,12 +1851,13 @@ uint32_t Renderer::UploadVertices(uint32_t address, uint32_t bytes, bool force) 
 void Renderer::LateSyncVertices() {
   for (uint64_t key : frame_ranges_) {
     VertexRange& r = ranges_[key];
-    if (r.captures == 1 && r.seen_frame == frame_ && r.arena_offset == UINT32_MAX) {
+    if (!no_late_sync_ && r.captures == 1 && r.seen_frame == frame_ && r.arena_offset == UINT32_MAX) {
       uint32_t address = uint32_t(key >> 32), bytes = uint32_t(key);
       const uint8_t* src = Mem()->physical_membase() + address;
       uint64_t h = XXH3_64bits(src, bytes);
       if (h != r.hash) {
         std::memcpy(vertex_map_ + r.ring_offset, src, bytes);
+        ++stat_late_;
         r.hash = h;
         r.changed_frame = frame_;
       }
@@ -2318,7 +2451,7 @@ void Renderer::Draw(uint32_t device, uint32_t prim, std::vector<uint32_t>& vids,
   uint32_t mode = Reg(device, 0x2205);
   if (kind == Kind::kTris && (mode & 3) == 3) return;  // both faces culled
 
-  VsEntry* vs = GetVertexShader(LoadV(device + dev::kVertexShader));
+  VsEntry* vs = GetVertexShader(device, LoadV(device + dev::kVertexShader));
   if (!vs) return skip("vertex shader");
   uint32_t program_cntl = Reg(device, 0x2180);
   uint32_t param_gen = (program_cntl >> 18) & 1 ? (Reg(device, 0x2181) >> 8) & 0xFF : ~0u;
@@ -2358,6 +2491,7 @@ void Renderer::Draw(uint32_t device, uint32_t prim, std::vector<uint32_t>& vids,
     if ((d0 & 3) == 3 && (d0 & ~3u) >= kPhysicalSize) d0 = (PhysOf(d0 & ~3u) & 0x1FFFFFFCu) | 3u;
   }
   // --- Vertex data: copies in the ring or arena, and the fetch constants point there.
+  ++draw_serial_;
   bool vertex_ok = true;
   for (uint32_t k = 0; k < 96; ++k) {
     if (!((vs->info.vfetch_used[k >> 6] >> (k & 63)) & 1)) continue;
@@ -2763,6 +2897,12 @@ void Renderer::Clear(uint32_t device, uint32_t count, uint32_t rects, uint32_t f
       for (uint32_t i = 0; i < 4; ++i) open_on |= t.color[i] && (t.color[i]->view == pass_views_[i] || t.color[i]->view_gamma == pass_views_[i]);
       open_on |= t.depth && t.depth->view == pass_views_[4];
     }
+    // After draws in the open pass on these very targets: cleared in the pass (tile memory) rather than ending the pass,
+    // which would write everything to memory and read it back.
+    if (open_on && pass_draws_ > 0 && SamePass(t)) {
+      ClearInPass(t, flags, c, dsv, {{0, 0}, {pass_w_, pass_h_}});
+      return;
+    }
     if (open_on) EndPass();
     for (uint32_t i = 0; i < 4; ++i) {
       if (t.color[i] && (flags & (1u << i))) {
@@ -2784,26 +2924,41 @@ void Renderer::Clear(uint32_t device, uint32_t count, uint32_t rects, uint32_t f
     return;
   }
   BeginPass(t);
-  std::vector<VkClearAttachment> attachments;
-  for (uint32_t i = 0; i < 4; ++i) {
-    if (t.color[i] && (flags & (1u << i))) attachments.push_back({VK_IMAGE_ASPECT_COLOR_BIT, i, c});
-  }
-  if (t.depth && (flags & 0x30)) {
-    VkImageAspectFlags a = ((flags & 0x10) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | ((flags & 0x20) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
-    attachments.push_back({a, 0, dsv});
-  }
-  if (attachments.empty()) return;
   for (uint32_t i = 0; i < std::min(count, 64u); ++i) {
     uint32_t r = rects + i * 16;
     int32_t left = std::max(int32_t(LoadV(r)), 0), top = std::max(int32_t(LoadV(r + 4)), 0);
     int32_t right = std::min(int32_t(LoadV(r + 8)), int32_t(t.width)), bottom = std::min(int32_t(LoadV(r + 12)), int32_t(t.height));
     if (right <= left || bottom <= top) continue;
-    VkClearRect rect{};
-    rect.rect = {{int32_t(std::lround(float(left) * t.scale)), int32_t(std::lround(float(top) * t.scale))},
-                 {uint32_t(std::lround(float(right - left) * t.scale)), uint32_t(std::lround(float(bottom - top) * t.scale))}};
-    rect.layerCount = 1;
-    vkCmdClearAttachments(Cmd(), uint32_t(attachments.size()), attachments.data(), 1, &rect);
+    ClearInPass(t, flags, c, dsv,
+                {{int32_t(std::lround(float(left) * t.scale)), int32_t(std::lround(float(top) * t.scale))},
+                 {uint32_t(std::lround(float(right - left) * t.scale)), uint32_t(std::lround(float(bottom - top) * t.scale))}});
   }
+}
+
+// The views BeginPass(t) would use are the open pass's.
+bool Renderer::SamePass(const Targets& t) const {
+  VkImageView views[5] = {};
+  for (uint32_t i = 0; i < 4; ++i)
+    if (t.color[i]) views[i] = t.gamma[i] && t.color[i]->view_gamma ? t.color[i]->view_gamma : t.color[i]->view;
+  if (t.depth) views[4] = t.depth->view;
+  return pass_open_ && std::memcmp(pass_views_, views, sizeof(views)) == 0;
+}
+
+void Renderer::ClearInPass(const Targets& t, uint32_t flags, const VkClearValue& c, const VkClearValue& dsv, VkRect2D area) {
+  VkClearAttachment attachments[5];
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < 4; ++i) {
+    if (t.color[i] && (flags & (1u << i))) attachments[n++] = {VK_IMAGE_ASPECT_COLOR_BIT, i, c};
+  }
+  if (t.depth && (flags & 0x30)) {
+    VkImageAspectFlags a = ((flags & 0x10) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | ((flags & 0x20) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+    attachments[n++] = {a, 0, dsv};
+  }
+  if (!n || !area.extent.width || !area.extent.height) return;
+  VkClearRect rect{};
+  rect.rect = area;
+  rect.layerCount = 1;
+  vkCmdClearAttachments(Cmd(), n, attachments, 1, &rect);
 }
 
 // --- Resolve -----------------------------------------------------------------------------------
@@ -2840,6 +2995,7 @@ void Renderer::Resolve(uint32_t device, uint32_t flags, uint32_t src_rect, uint3
         uint32_t s = std::min(slice, r->slices - 1);
         if (src && w > 0 && h > 0) {
           FlushClears(src);
+          if (src->depth) DepthUsed(src);
           VkCommandBuffer cmd = Cmd();
           VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
           ca.imageView = r->rtvs[s];
@@ -3013,6 +3169,10 @@ void Renderer::Swap(uint32_t device, uint32_t front_texture) {
   RefreshTextures();
   LateSyncVertices();
   EndPass();
+  pass_depth_rt_[1].swap(pass_depth_rt_[0]);
+  pass_depth_needed_[1].swap(pass_depth_needed_[0]);
+  pass_depth_rt_[0].clear();
+  pass_depth_needed_[0].clear();
   if (frame_ % 30 == 0) EvictTextures();
   Resolved* r = nullptr;
   if (front_texture) {
@@ -3056,6 +3216,14 @@ void Renderer::Swap(uint32_t device, uint32_t front_texture) {
                 frame_, seconds > 0.01 ? double(frame_ - frames_at) / seconds : 0.0, wait_ms_ / frames_done, frame_draws_, frame_skipped_, frame_passes_,
                 textures_.size(), texture_bytes_ >> 20, evicted_, pipelines_.size(), vertex_used_ >> 20, index_used_ >> 20, uniform_used_ >> 20,
                 arena_used_ >> 20, rss_pages * 4096 >> 20);
+    REXLOG_INFO("bf2native: vertex ranges rewritten between draws {}, refreshed after their draw {}; hashed {} MB/frame, {} MB/frame spared by the watch",
+                stat_rewrites_, stat_late_, (stat_hashed_ / frames_done) >> 20, (stat_skipped_ / frames_done) >> 20);
+    stat_rewrites_ = stat_late_ = 0;
+    stat_hashed_ = stat_skipped_ = 0;
+    if (depth_discard_ || depth_mispredicts_)
+      REXLOG_INFO("bf2native: depth stores skipped {} a frame, {} wrong guesses so far", stat_depth_discards_ / frames_done,
+                  depth_mispredicts_);
+    stat_depth_discards_ = 0;
     last_log = now;
     frames_at = frame_;
     wait_ms_ = 0;

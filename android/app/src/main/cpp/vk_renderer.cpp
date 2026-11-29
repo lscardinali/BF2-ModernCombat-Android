@@ -573,8 +573,9 @@ uint32_t TexelBytes(VkFormat f) {
   }
 }
 
-// user/rt32: 2_10_10_10_FLOAT targets (the scene) in 32 bits, B10G11R11 float, instead of 64-bit RGBA16F: half the
-// bandwidth and tile memory. No alpha (the guest format has 2 bits): a resolve of it reads alpha 1.
+// 2_10_10_10_FLOAT targets (the scene) in 32 bits, B10G11R11 float, instead of 64-bit RGBA16F: half the bandwidth and
+// tile memory. No alpha (the guest format has 2 bits): a resolve of it reads alpha 1; nothing in this game shows it.
+// user/no_rt32: RGBA16F.
 bool g_rt32 = false;
 
 VkFormat ColorFormat(uint32_t f) {
@@ -1077,9 +1078,9 @@ bool Renderer::Init() {
   record_thread_ = !std::filesystem::exists(g_user_dir / "no_record_thread");
   flow_spec_ = !std::filesystem::exists(g_user_dir / "no_flow_spec");
   if (!flow_spec_) REXLOG_INFO("bf2native: no straight-line pixel shader variants (user/no_flow_spec)");
-  g_rt32 = std::filesystem::exists(g_user_dir / "rt32") &&
+  g_rt32 = !std::filesystem::exists(g_user_dir / "no_rt32") &&
            (FormatFeatures(VK_FORMAT_B10G11R11_UFLOAT_PACK32) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT);
-  if (g_rt32) REXLOG_INFO("bf2native: 2_10_10_10_FLOAT targets as B10G11R11 (user/rt32)");
+  REXLOG_INFO("bf2native: 2_10_10_10_FLOAT targets as {}", g_rt32 ? "B10G11R11" : "RGBA16F");
   REXLOG_INFO("bf2native: commands recorded {}", record_thread_ ? "on the present thread" : "on the game thread (user/no_record_thread)");
   depth_discard_ = std::filesystem::exists(g_user_dir / "depth_discard");
   full_barrier_ = std::filesystem::exists(g_user_dir / "full_barrier");
